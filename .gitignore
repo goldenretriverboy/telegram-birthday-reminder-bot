@@ -221,3 +221,20 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Go, local state and credentials
+/bot
+/bin/
+/data/
+*.test
+*.out
+*.db*
+*.sqlite*
+.env.*
+!.env.example
+*.pem
+*.key
+.DS_Store
+
+# Local planning notes. The public implementation checklist is in docs.
+/telegram-team-bot-plan.md

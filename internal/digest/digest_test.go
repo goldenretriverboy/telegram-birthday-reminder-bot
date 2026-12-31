@@ -1,0 +1,91 @@
+package digest
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/goldenretriverboy/telegram-birthday-reminder-bot/internal/research"
+	"github.com/goldenretriverboy/telegram-birthday-reminder-bot/internal/secrets"
+	"github.com/goldenretriverboy/telegram-birthday-reminder-bot/internal/store"
+	"github.com/goldenretriverboy/telegram-birthday-reminder-bot/internal/weather"
+)
+
+type mock struct {
+	calls    int
+	err      error
+	notified int64
+}
+
+func (m *mock) Forecast(context.Context, weather.Place, time.Time) (string, error) {
+	return "Алматы, -5", nil
+}
+
+func (m *mock) Generate(_ context.Context, k, model string, r research.Request) (research.Result, error) {
+	m.calls++
+	if k != "only-test" || model != "model" || !r.Monday {
+		return research.Result{}, errors.New("bad request")
+	}
+	return research.Result{Items: []research.Item{{Text: "итог", URL: "https://example.org"}, {Text: "факт", URL: "https://example.org/a"}}}, m.err
+}
+
+func setup(t *testing.T) (*Service, *mock, store.Chat, time.Time) {
+	db, e := store.Open(":memory:")
+	if e != nil {
+		t.Fatal(e)
+	}
+	t.Cleanup(func() { db.Close() })
+	c, _ := db.Join(-1, "A")
+	db.State(c.ID, "active", 0)
+	c, _ = db.Chat(-1)
+	m := &mock{}
+	s := &Service{DB: db, Master: &secrets.Key{}, AI: m, Weather: m, Notify: func(_ context.Context, id int64, _ string) { m.notified = id }}
+	if e = s.Connect(c.ID, 5, "only-test", "model"); e != nil {
+		t.Fatal(e)
+	}
+	d, _ := time.Parse(time.DateOnly, "2026-01-12")
+	return s, m, c, d
+}
+
+func TestCacheAndManual(t *testing.T) {
+	s, m, c, d := setup(t)
+	ctx := context.Background()
+	for _, slot := range []int{1, 1, 2, 3} {
+		if e := s.Prepare(ctx, c, d, slot); e != nil {
+			t.Fatal(e)
+		}
+	}
+	msg, e := s.Preview(ctx, c, d, false)
+	if e != nil || !strings.Contains(msg, "За выходные") || m.calls != 1 {
+		t.Fatal(msg, e, m.calls)
+	}
+	for i := 0; i < 3; i++ {
+		if _, e = s.Preview(ctx, c, d, true); e != nil {
+			t.Fatal(e)
+		}
+	}
+	if _, e = s.Preview(ctx, c, d, true); !errors.Is(e, ErrLimit) || m.calls != 4 {
+		t.Fatal(e, m.calls)
+	}
+}
+
+func TestFallback(t *testing.T) {
+	s, m, c, d := setup(t)
+	ctx := context.Background()
+	m.err = errors.New("offline")
+	for _, slot := range []int{1, 1, 2, 3, 3} {
+		s.Prepare(ctx, c, d, slot)
+	}
+	msg, _ := s.Preview(ctx, c, d, false)
+	if m.calls != 3 || !strings.Contains(msg, "не подгрузилось") || !strings.Contains(msg, "-5") {
+		t.Fatal(msg, m.calls)
+	}
+	m.err = research.ErrRejected
+	s.Preview(ctx, c, d, true)
+	s.Preview(ctx, c, d, true)
+	if m.notified != 5 || m.calls != 4 {
+		t.Fatal(m)
+	}
+}
