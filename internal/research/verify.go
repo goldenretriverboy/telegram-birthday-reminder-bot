@@ -5,11 +5,13 @@ import (
 	"errors"
 	"html"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -17,7 +19,10 @@ import (
 	parser "golang.org/x/net/html"
 )
 
-type Item struct{ Topic, URL, Text, Author, Quote string }
+type Item struct {
+	URL, Text string
+	Topic     string `json:",omitempty"` // topic from older history entries
+}
 type Reader func(context.Context, string) (string, error)
 
 func safeURL(raw string) bool {
@@ -76,16 +81,22 @@ func dial(ctx context.Context, network, addr string) (net.Conn, error) {
 
 var pages = &http.Client{
 	Timeout: 6 * time.Second, Transport: &http.Transport{DialContext: dial, MaxResponseHeaderBytes: 65536},
-	CheckRedirect: func(r *http.Request, via []*http.Request) error {
-		if len(via) > 4 || !safeURL(r.URL.String()) {
-			return errBlocked
-		}
-		return nil
-	},
+	CheckRedirect: func(*http.Request, []*http.Request) error { return errBlocked },
+}
+
+// Only exact editorial hosts, never a wildcard or a model-provided domain.
+var publishers = []string{"nplus1.ru", "elementy.ru", "www.nkj.ru", "news.itmo.ru", "www.msu.ru", "new.ras.ru"}
+
+func articleURL(raw string) bool {
+	if !safeURL(raw) {
+		return false
+	}
+	u, _ := url.Parse(raw)
+	return slices.Contains(publishers, strings.ToLower(u.Hostname())) && len(u.Path) > 1 && u.Fragment == ""
 }
 
 func ReadPage(ctx context.Context, raw string) (string, error) {
-	if !safeURL(raw) {
+	if !articleURL(raw) {
 		return "", errBlocked
 	}
 	req, e := http.NewRequestWithContext(ctx, "GET", raw, nil)
@@ -97,38 +108,11 @@ func ReadPage(ctx context.Context, raw string) (string, error) {
 		return "", errBlocked
 	}
 	defer res.Body.Close()
-	if res.StatusCode != 200 {
+	kind, params, err := mime.ParseMediaType(res.Header.Get("Content-Type"))
+	if res.StatusCode != 200 || err != nil || kind != "text/html" || params["charset"] != "" && !strings.EqualFold(params["charset"], "utf-8") {
 		return "", errBlocked
 	}
-	z := parser.NewTokenizer(io.LimitReader(res.Body, 2<<20))
-	var b strings.Builder
-	skip := false
-	for {
-		switch z.Next() {
-		case parser.ErrorToken:
-			if z.Err() != io.EOF {
-				return "", errBlocked
-			}
-			return b.String(), nil
-		case parser.StartTagToken:
-			name, _ := z.TagName()
-			switch string(name) {
-			case "style", "script", "noscript":
-				skip = true
-			}
-		case parser.EndTagToken:
-			name, _ := z.TagName()
-			switch string(name) {
-			case "style", "script", "noscript":
-				skip = false
-			}
-		case parser.TextToken:
-			if !skip {
-				b.Write(z.Text())
-				b.WriteByte(' ')
-			}
-		}
-	}
+	return paragraphs(res.Body)
 }
 
 func norm(s string) string { return strings.ToLower(strings.Join(strings.Fields(s), " ")) }
@@ -138,70 +122,170 @@ func canonical(raw string) string {
 		return raw
 	}
 	u.Fragment = ""
+	u.RawQuery = ""
+	u.ForceQuery = false
 	u.Host = strings.ToLower(u.Host)
 	return u.String()
 }
 
 // Telegram auto-links URLs even in escaped plain text.
-var embeddedLink = regexp.MustCompile(`(?i)(?:[a-z]+://|www\.|[\p{L}\d-]+\.[\p{L}]{2,}\b|@[a-z0-9_]{4,})`)
+var embeddedLink = regexp.MustCompile(`(?i)(?:[a-z]+://|www\.|[\p{L}\d-]+\.[\p{L}]{2,}|@[a-z0-9_]{4,})`)
 
-func Filter(ctx context.Context, items []Item, sources map[string]bool, history []Item, quote bool, limit int, read Reader) []Item {
-	seen := map[string]bool{}
-	mark := func(i Item) { seen[canonical(i.URL)] = true; seen[norm(i.Topic)] = true }
-	for _, i := range history {
-		mark(i)
+// Reject the entire paragraph if an inline element could change its meaning.
+// The reader returns one intact, whitespace-normalized paragraph per line.
+func paragraphs(r io.Reader) (string, error) {
+	const maxSize = 2 << 20
+	raw, err := io.ReadAll(io.LimitReader(r, maxSize+1))
+	if err != nil || len(raw) > maxSize || !utf8.Valid(raw) {
+		return "", errBlocked
 	}
-	var passed []Item
-	for _, i := range items {
-		if !sources[i.URL] || !safeURL(i.URL) || seen[canonical(i.URL)] || seen[norm(i.Topic)] {
-			continue
-		}
-		if norm(i.Topic) == "" || norm(i.Text) == "" || embeddedLink.MatchString(i.Text) ||
-			utf8.RuneCountInString(i.Text) > 650 || len(i.Topic) > 400 {
-			continue
-		}
-		page, e := read(ctx, i.URL)
-		if e != nil {
-			continue
-		}
-		if quote || i.Quote != "" {
-			page = norm(page)
-			if norm(i.Author) == "" || utf8.RuneCountInString(norm(i.Quote)) < 8 || !strings.Contains(page, norm(i.Author)) || !strings.Contains(page, norm(i.Quote)) {
-				continue
+	doc, err := parser.Parse(strings.NewReader(string(raw)))
+	if err != nil {
+		return "", errBlocked
+	}
+	var lines []string
+	var walk func(*parser.Node, bool)
+	walk = func(n *parser.Node, article bool) {
+		if n.Type == parser.ElementNode {
+			if excluded(n) {
+				return
+			}
+			switch n.Data {
+			case "article", "main":
+				article = true
+			case "head", "aside", "footer", "header", "nav", "form", "script", "style", "template", "noscript", "dialog", "iframe", "svg":
+				return
+			case "p":
+				if article {
+					var b strings.Builder
+					if inlineText(&b, n) {
+						text := strings.Join(strings.Fields(b.String()), " ")
+						if usable(text) {
+							lines = append(lines, text)
+						}
+					}
+				}
+				return
 			}
 		}
-		mark(i)
-		passed = append(passed, i)
-		if len(passed) == limit {
-			break
+		for child := n.FirstChild; child != nil; child = child.NextSibling {
+			walk(child, article)
 		}
 	}
-	return passed
+	walk(doc, false)
+	return strings.Join(lines, "\n"), nil
 }
 
-var numbers = regexp.MustCompile(`[-+]?\d+(?:[.,]\d+)?`)
+func excluded(n *parser.Node) bool {
+	for _, a := range n.Attr {
+		switch a.Key {
+		case "hidden", "inert", "style":
+			return true
+		case "aria-hidden":
+			if a.Val == "true" {
+				return true
+			}
+		case "class", "id":
+			s := strings.ToLower(a.Val)
+			if strings.Contains(s, "comment") || strings.Contains(s, "hidden") || strings.Contains(s, "advert") {
+				return true
+			}
+		}
+	}
+	return false
+}
 
-func WeatherOK(phrase, forecast string) bool {
-	if phrase == "" || forecast == "" || embeddedLink.MatchString(phrase) || utf8.RuneCountInString(phrase) > 200 {
-		return false
-	}
-	normalize := func(s string) string { return strings.NewReplacer("−", "-", "+", "").Replace(s) }
-	allowed := map[string]bool{}
-	for _, n := range numbers.FindAllString(normalize(forecast), -1) {
-		allowed[n] = true
-	}
-	for _, n := range numbers.FindAllString(normalize(phrase), -1) {
-		if !allowed[n] {
+func inlineText(b *strings.Builder, n *parser.Node) bool {
+	for c := n.FirstChild; c != nil; c = c.NextSibling {
+		switch c.Type {
+		case parser.TextNode:
+			b.WriteString(c.Data)
+		case parser.ElementNode:
+			switch c.Data {
+			case "b", "strong", "i", "em", "span", "a":
+				if excluded(c) || !inlineText(b, c) {
+					return false
+				}
+			default:
+				return false
+			}
+		default:
 			return false
 		}
 	}
 	return true
 }
 
+var prose = regexp.MustCompile(`^[А-ЯЁ][А-Яа-яЁёA-Za-z0-9 ,.:()«»„“”%–—‑-]+\.$`)
+
+func usable(s string) bool {
+	n := len(strings.Fields(s))
+	return n >= 4 && n <= 25 && utf8.RuneCountInString(s) <= 220 && prose.MatchString(s) && !embeddedLink.MatchString(s) && !strings.Contains(s, "...")
+}
+
+// Only server-side reads can produce candidates. Never pass the generated
+// search summary, snippets or URLs from the writer to the renderer.
+func collect(ctx context.Context, sources []string, history []Item, read Reader) []Item {
+	seen := map[string]bool{}
+	for _, i := range history {
+		seen[canonical(i.URL)] = true
+		seen[norm(i.Text)] = true
+	}
+	var items []Item
+	reads := 0
+	for _, raw := range sources {
+		if reads >= 8 || ctx.Err() != nil {
+			break
+		}
+		if !articleURL(raw) || seen[canonical(raw)] {
+			continue
+		}
+		seen[canonical(raw)] = true
+		reads++
+		page, e := read(ctx, raw)
+		if e != nil {
+			continue
+		}
+		taken := 0
+		for line := range strings.SplitSeq(page, "\n") {
+			if !usable(line) || seen[norm(line)] {
+				continue
+			}
+			seen[norm(line)] = true
+			items = append(items, Item{URL: raw, Text: line})
+			taken++
+			if taken == 3 {
+				break
+			}
+		}
+	}
+	return items
+}
+
+func selectItems(items []Item, ids []int, limit int) []Item {
+	seen := map[string]bool{}
+	var selected []Item
+	for _, id := range ids {
+		if id <= 0 || id > len(items) {
+			continue
+		}
+		i := items[id-1]
+		if seen[i.URL] {
+			continue
+		}
+		seen[i.URL] = true
+		selected = append(selected, i)
+		if len(selected) == limit {
+			break
+		}
+	}
+	return selected
+}
+
 func Render(items []Item) string {
 	var lines []string
 	for _, i := range items {
-		lines = append(lines, html.EscapeString(i.Text)+` <a href="`+html.EscapeString(i.URL)+`">Источник</a>`)
+		lines = append(lines, "«"+html.EscapeString(i.Text)+"» "+`<a href="`+html.EscapeString(i.URL)+`">Источник</a>`)
 	}
 	return strings.Join(lines, "\n\n")
 }

@@ -139,3 +139,40 @@ func TestReminderTextCanStartWithSlash(t *testing.T) {
 		t.Fatal(got, e)
 	}
 }
+
+func TestReminderDeliveryMode(t *testing.T) {
+	h, m := testBot(t)
+	ctx := context.Background()
+	c, _ := h.DB.Join(-1, "A")
+	h.DB.State(c.ID, "active", 0)
+	chat := msg(-1, 2, "").Chat
+	for _, a := range []string{"reminder_text", "reminder_schedule"} {
+		h.Button(ctx, chat, 2, a)
+		input := map[string]string{"reminder_text": "Встреча", "reminder_schedule": "пт 17:00"}
+		h.Message(ctx, response(m.sent, 2, input[a]))
+	}
+	h.Button(ctx, chat, 2, "reminder_on")
+	if findButton(m, "reminder_delivery") == "" || !strings.Contains(m.last, "17:00") {
+		t.Fatal(m.last)
+	}
+	h.Button(ctx, chat, 3, "reminder_delivery")
+	if m.last != denied {
+		t.Fatal(m.last)
+	}
+	h.Button(ctx, chat, 2, "reminder_delivery")
+	got, err := h.DB.Chat(-1)
+	if err != nil || !got.Reminder.WithDigest || got.Reminder.Enabled || got.Reminder.Minute != 1020 || !strings.Contains(m.last, "09:00") {
+		t.Fatal(got, m.last)
+	}
+	h.Button(ctx, chat, 2, "reminder_schedule")
+	h.Message(ctx, response(m.sent, 2, "будни"))
+	h.Button(ctx, chat, 2, "reminder_on")
+	got, err = h.DB.Chat(-1)
+	if err != nil || !got.Reminder.Enabled || got.Reminder.Repeat != "weekdays" || got.Reminder.Minute != 1020 || !strings.Contains(m.last, "09:00") {
+		t.Fatal(got, m.last, err)
+	}
+	h.Button(ctx, chat, 2, "reminder_delivery")
+	if !strings.Contains(m.last, "17:00") {
+		t.Fatal(m.last)
+	}
+}

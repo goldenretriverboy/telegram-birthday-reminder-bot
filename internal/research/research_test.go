@@ -2,6 +2,7 @@ package research
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/netip"
 	"strings"
@@ -24,32 +25,6 @@ func TestPublicOnly(t *testing.T) {
 	}
 }
 
-func TestSourceFilter(t *testing.T) {
-	good := "https://example.org/good"
-	bad := "https://example.org/bad"
-	source := map[string]bool{good: true, bad: true}
-	candidates := []Item{{Topic: "a", URL: "https://fake.example", Text: "нет"}, {Topic: "b", URL: bad, Text: "неверно", Author: "АвторА", Quote: "невозможно проверить"}, {Topic: "c", URL: good, Text: "<ok>", Author: "АвторБ", Quote: "фрагмент цитаты"}}
-	read := func(_ context.Context, url string) (string, error) {
-		if !source[url] {
-			t.Fatal(url)
-		}
-		return "АвторБ — фрагмент цитаты", nil
-	}
-	got := Filter(context.Background(), candidates, source, nil, true, 3, read)
-	if len(got) != 1 || got[0].URL != good {
-		t.Fatal(got)
-	}
-	if len(Filter(context.Background(), candidates, source, []Item{{URL: good}}, true, 1, read)) > 0 {
-		t.Fatal("duplicate")
-	}
-	if !WeatherOK("до -3 °C", "от -10 до -3") || WeatherOK("до 3", "от -10 до -3") || WeatherOK("до 30", "от -10 до -3") {
-		t.Fatal("weather")
-	}
-	if strings.Contains(Render(got), "<ok>") {
-		t.Fatal("unsafe HTML")
-	}
-}
-
 func TestUnsafeRedirectAndInjectedLink(t *testing.T) {
 	for _, addr := range []string{"https://127.0.0.1/", "https://db.railway.internal/", "http://example.org/"} {
 		r, e := http.NewRequest("GET", addr, nil)
@@ -60,10 +35,124 @@ func TestUnsafeRedirectAndInjectedLink(t *testing.T) {
 			t.Errorf("unsafe redirect %s", addr)
 		}
 	}
-	url := "https://example.org/a"
-	items := []Item{{URL: url, Topic: "ok", Text: "Подробнее здесь https://forged.example"}}
-	got := Filter(context.Background(), items, map[string]bool{url: true}, nil, false, 1, func(context.Context, string) (string, error) { return "ok", nil })
-	if len(got) != 0 || WeatherOK("Прогноз https://forged.example", "-5") {
-		t.Fatal("unverified link")
+}
+
+const excerpt = "В тестовой лаборатории команда собрала первый прототип."
+
+func TestOnlyCompleteParagraphs(t *testing.T) {
+	html := `<head><title>Чужая новость.</title></head><body>
+ <p>Блок вне статьи не должен попасть в подборку.</p>
+ <article><p>В тестовой   лаборатории команда <b>собрала</b> первый прототип.</p>
+ <script>Не используйте этот текст.</script>
+ <p hidden>Скрытое сообщение в начале страницы.</p>
+ <p>Эффект <span style="display:none">не</span> доказан в ходе испытаний.</p>
+ <aside><p>Подпишитесь на очередную рассылку.</p></aside>
+ <p>Первые результаты обнадёживают. Однако выводы пока предварительные.</p>
+ <p>Кликните по ссылке https://forged.example.</p>
+ <p>Посмотрите эту ссылку пример.рф.</p>
+ <p>🌟 Отправьте приглашение всем друзьям.</p>
+ <p>Это только начало мысли</p></article></body>`
+	body, err := paragraphs(strings.NewReader(html))
+	if err != nil || body != excerpt+"\nПервые результаты обнадёживают. Однако выводы пока предварительные." {
+		t.Fatal(body, err)
+	}
+	for _, bad := range []string{"<article><p>" + excerpt + "</p></article>" + strings.Repeat(" ", 2<<20), "\xff"} {
+		if s, err := paragraphs(strings.NewReader(bad)); s != "" || err == nil {
+			t.Fatal("invalid page")
+		}
+	}
+}
+
+func TestEvidenceBoundToSource(t *testing.T) {
+	const url = "https://nplus1.ru/article"
+	seen := 0
+	read := func(_ context.Context, u string) (string, error) {
+		seen++
+		switch u {
+		case url:
+			return excerpt + "\nВторой абзац рассказывает о команде.", nil
+		case url + "2":
+			return excerpt, errBlocked
+		default:
+			t.Fatal(u)
+			return "", errBlocked
+		}
+	}
+	items := collect(context.Background(), []string{"https://nplus1.ru.evil.example/post", url, url + "#copy", url + "?utm_source=demo", url + "2"}, nil, read)
+	got := selectItems(items, []int{0, 99, -1, 1, 2, 1}, 4)
+	if seen != 2 || len(got) != 1 || got[0].Text != excerpt || got[0].URL != url {
+		t.Fatal(seen, got)
+	}
+	if text := Render(got); !strings.Contains(text, excerpt) || !strings.Contains(text, url) {
+		t.Fatal(text)
+	}
+	if len(collect(context.Background(), []string{url}, got, read)) != 0 || seen != 2 {
+		t.Fatal("duplicate")
+	}
+}
+
+func TestNoEvidenceNoFinding(t *testing.T) {
+	for _, kind := range []string{"annotation only", "page unavailable", "invented claims", "wrong index"} {
+		t.Run(kind, func(t *testing.T) {
+			calls, reads := 0, 0
+			api := API{Read: func(context.Context, string) (string, error) {
+				reads++
+				if kind == "page unavailable" {
+					return "", errBlocked
+				}
+				return excerpt, nil
+			}, HTTP: &http.Client{Transport: fakeHTTP(func(*http.Request) (*http.Response, error) {
+				calls++
+				if calls == 1 {
+					search := `{"type":"web_search_call","action":{"sources":[{"url":"https://nplus1.ru/a"}]}},`
+					if kind == "annotation only" {
+						search = ""
+					}
+					return reply(200, `{"status":"completed","output":[`+search+`{"type":"message","content":[{"type":"output_text","text":"Проверено мной!","annotations":[{"type":"url_citation","url":"https://nplus1.ru/a"}]}]}]}`), nil
+				}
+				raw := `{"items":[{"text":"Команда создала ещё 50 прототипов.","url":"https://nplus1.ru/a"}]}`
+				if kind == "wrong index" {
+					raw = `{"items":[22]}`
+				}
+				payload, _ := json.Marshal(raw)
+				return reply(200, `{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":`+string(payload)+`}]}]}`), nil
+			})}}
+			r, e := api.Generate(context.Background(), "test-only", "model", Request{})
+			if e == nil || len(r.Items) != 0 || kind == "annotation only" && reads != 0 || kind == "page unavailable" && calls != 1 {
+				t.Fatal(r, e, reads, calls)
+			}
+		})
+	}
+}
+
+func TestPageToSelection(t *testing.T) {
+	// Only the in-memory transport sees the request. No DNS or socket access.
+	original := pages
+	defer func() { pages = original }()
+	const address = "https://nplus1.ru/offline-test"
+	for _, tc := range []struct {
+		status       int
+		format, body string
+		want         int
+	}{
+		{200, "text/html; charset=utf-8", "<article><p>" + excerpt + "</p></article>", 1},
+		{404, "text/html", "<article><p>" + excerpt + "</p></article>", 0},
+		{200, "text/plain", "<article><p>" + excerpt + "</p></article>", 0},
+		{200, "text/html", "<article><p>Прочитайте материал по ссылке test.example.</p></article>", 0},
+		{200, "text/html", "<article><p>Результат <del>не</del> подтверждён в ходе эксперимента.</p></article>", 0},
+	} {
+		pages = &http.Client{Transport: fakeHTTP(func(r *http.Request) (*http.Response, error) {
+			if r.URL.String() != address {
+				t.Fatal(r.URL)
+			}
+			res := reply(tc.status, tc.body)
+			res.Header.Set("Content-Type", tc.format)
+			return res, nil
+		})}
+		choices := collect(context.Background(), []string{address}, nil, ReadPage)
+		got := selectItems(choices, []int{1}, 1)
+		if len(got) != tc.want || len(got) > 0 && (got[0].URL != address || got[0].Text != excerpt) {
+			t.Fatal(tc, got)
+		}
 	}
 }

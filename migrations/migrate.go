@@ -7,3 +7,6 @@ var Initial string
 
 //go:embed 002.sql
 var Reminders string
+
+//go:embed 003.sql
+var CombinedDelivery string

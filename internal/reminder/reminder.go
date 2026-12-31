@@ -23,6 +23,7 @@ type Reminder struct {
 	Text             string
 	Enabled          bool
 	IncludeBirthdays bool
+	WithDigest       bool
 	Since            int64 // activation time, rounded down to the minute
 }
 
@@ -113,6 +114,14 @@ func (s Schedule) NextDate(d time.Time) time.Time {
 		next = next.AddDate(0, 0, 1)
 	}
 	return next
+}
+
+// Effective borrows the digest clock without overwriting the standalone time.
+func (r Reminder) Effective(digestMinute int) Reminder {
+	if r.WithDigest {
+		r.Minute = digestMinute
+	}
+	return r
 }
 
 func (r Reminder) Ready() bool {

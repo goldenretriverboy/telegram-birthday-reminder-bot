@@ -44,6 +44,13 @@ func (h *Handler) settings(ctx context.Context, c store.Chat) {
 		return "выкл"
 	}
 	summary := fmt.Sprintf("<b>%s</b> · %s\nСводка в %02d:%02d\nНапоминание группы — %s\nКлюч OpenAI — %s", html.EscapeString(c.City), html.EscapeString(c.Zone), c.Minute/60, c.Minute%60, reminderStatus(c), status)
+	loc, err := time.LoadLocation(c.Zone)
+	if err == nil {
+		var status string
+		if h.DB.QueryRow("SELECT status FROM outbox WHERE chat=? AND date=? AND kind='daily'", c.ID, time.Now().In(loc).Format(time.DateOnly)).Scan(&status) == nil && status == "sent" {
+			summary += "\nСегодня плановое сообщение уже отправлено. Смена времени не повторит его."
+		}
+	}
 	h.menu(ctx, c.TG, summary,
 		[]button{key("Время сводки", "time"), key("Город", "city")},
 		[]button{key("Заранее о днях рождения · "+flag(c.Reminders), "reminders")},
@@ -142,7 +149,7 @@ func (h *Handler) Button(ctx context.Context, chat models.Chat, user int64, data
 		if !ok {
 			return
 		}
-		if e = h.DB.State(id, state, 0); e != nil {
+		if e = h.DB.State(id, state, now.Truncate(time.Minute).Unix()); e != nil {
 			h.say(ctx, user, "Чат недоступен.")
 			return
 		}
@@ -179,7 +186,7 @@ func (h *Handler) Button(ctx context.Context, chat models.Chat, user int64, data
 	case "settings":
 		h.settings(ctx, c)
 		return
-	case "reminder", "collection", "reminder_text", "reminder_schedule", "reminder_list", "reminder_on", "reminder_off":
+	case "reminder", "collection", "reminder_text", "reminder_schedule", "reminder_list", "reminder_delivery", "reminder_on", "reminder_off":
 		h.reminderButton(ctx, c, user, kind, now)
 		return
 	case "city", "time":

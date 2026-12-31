@@ -12,14 +12,13 @@ import (
 	"github.com/openai/openai-go/v4"
 	"github.com/openai/openai-go/v4/option"
 
+	"github.com/goldenretriverboy/telegram-birthday-reminder-bot/internal/weather"
 	"github.com/goldenretriverboy/telegram-birthday-reminder-bot/prompts"
 )
 
-const quoteCategory = "цитата с историей"
-
 func Category(previous string) string {
 	choices := []string{}
-	for _, c := range []string{quoteCategory, "наука и природа", "этот день в истории", "человек или изобретение", "технологический курьёз", "свежая хорошая новость"} {
+	for _, c := range []string{"командная работа", "неожиданное открытие", "простое решение сложной задачи", "полезное изобретение", "любопытство и творчество", "добрая новость"} {
 		if c != previous {
 			choices = append(choices, c)
 		}
@@ -34,8 +33,8 @@ type Request struct {
 }
 
 type Result struct {
-	Items   []Item
-	Weather string
+	Items []Item
+	Style weather.Style
 }
 
 type Usage struct {
@@ -55,7 +54,7 @@ var errEmpty = errors.New("no verified results")
 
 type object = map[string]any
 
-func (a API) call(ctx context.Context, key, model, instructions string, input any, search bool, limit int) (string, map[string]bool, error) {
+func (a API) call(ctx context.Context, key, model, instructions string, input object, search bool, limit int) (string, []string, error) {
 	if key == "" {
 		return "", nil, ErrRejected
 	}
@@ -74,14 +73,13 @@ func (a API) call(ctx context.Context, key, model, instructions string, input an
 		body["include"] = []string{"web_search_call.action.sources"}
 		body["max_tool_calls"] = limit
 	} else {
-		fields := []string{"topic", "text", "url", "author", "quote"}
-		properties := object{}
-		for _, f := range fields {
-			properties[f] = object{"type": "string"}
-		}
-		item := object{"type": "object", "properties": properties, "additionalProperties": false, "required": fields}
-		schema := object{"type": "object", "required": []string{"items", "weather"}, "additionalProperties": false, "properties": object{
-			"items": object{"type": "array", "items": item, "maxItems": 8}, "weather": object{"type": "string"}}}
+		forecast, _ := input["forecast"].(string)
+		style := object{"type": "object", "additionalProperties": false, "required": []string{"greeting", "tip"}, "properties": object{
+			"greeting": object{"type": "string", "enum": weather.Greetings()},
+			"tip":      object{"type": "string", "enum": weather.Tips(forecast)},
+		}}
+		schema := object{"type": "object", "required": []string{"items", "style"}, "additionalProperties": false, "properties": object{
+			"items": object{"type": "array", "items": object{"type": "integer"}, "maxItems": 8}, "style": style}}
 		body["text"] = object{"format": object{"name": "digest", "type": "json_schema", "strict": true, "schema": schema}}
 	}
 	var response struct {
@@ -95,12 +93,8 @@ func (a API) call(ctx context.Context, key, model, instructions string, input an
 				} `json:"sources"`
 			} `json:"action"`
 			Content []struct {
-				Type        string `json:"type"`
-				Text        string `json:"text"`
-				Annotations []struct {
-					Type string `json:"type"`
-					URL  string `json:"url"`
-				} `json:"annotations"`
+				Type string `json:"type"`
+				Text string `json:"text"`
 			} `json:"content"`
 		} `json:"output"`
 	}
@@ -112,12 +106,12 @@ func (a API) call(ctx context.Context, key, model, instructions string, input an
 		return "", nil, errors.New("OpenAI request failed")
 	}
 	var text strings.Builder
-	sources := map[string]bool{}
+	var sources []string
 	for _, out := range response.Output {
 		if out.Type == "web_search_call" {
 			response.Usage.Searches++
 			for _, s := range out.Action.Sources {
-				sources[s.URL] = true
+				sources = append(sources, s.URL)
 			}
 		}
 		if out.Type != "message" {
@@ -126,11 +120,6 @@ func (a API) call(ctx context.Context, key, model, instructions string, input an
 		for _, c := range out.Content {
 			if c.Type == "output_text" {
 				text.WriteString(c.Text)
-			}
-			for _, an := range c.Annotations {
-				if an.Type == "url_citation" {
-					sources[an.URL] = true
-				}
 			}
 		}
 	}
@@ -144,7 +133,7 @@ func (a API) call(ctx context.Context, key, model, instructions string, input an
 }
 
 func (a API) Probe(ctx context.Context, key, model string) error {
-	_, _, e := a.call(ctx, key, model, "Найди официальный сайт Open-Meteo. Дай только ссылку с источником.", "Open-Meteo", true, 1)
+	_, _, e := a.call(ctx, key, model, "Найди официальный сайт Open-Meteo. Дай только ссылку с источником.", object{"site": "Open-Meteo"}, true, 1)
 	return e
 }
 
@@ -153,33 +142,47 @@ func (a API) Generate(ctx context.Context, key, model string, r Request) (Result
 	defer cancel()
 	topics := []string{}
 	for _, i := range r.History {
-		topics = append(topics, i.Topic)
+		topic := i.Topic
+		if topic == "" {
+			topic = i.Text
+		}
+		topics = append(topics, topic)
+		if len(topics) == 20 {
+			break
+		}
 	}
-	data := object{"date": r.Date, "monday": r.Monday, "category": r.Category, "exclude": topics}
-	text, sources, e := a.call(ctx, key, model, prompts.Search, data, true, 6)
+	data := object{"date": r.Date, "monday": r.Monday, "category": r.Category, "exclude": topics, "publishers": publishers}
+	_, sources, e := a.call(ctx, key, model, prompts.Search, data, true, 6)
 	if e != nil {
 		return Result{}, e
 	}
-	data["material"] = text
-	data["forecast"] = r.Forecast
-	raw, _, e := a.call(ctx, key, model, prompts.Write, data, false, 0)
+	candidates := collect(ctx, sources, r.History, a.Read)
+	if len(candidates) == 0 {
+		return Result{}, errEmpty
+	}
+	var choices []object
+	for j, c := range candidates {
+		choices = append(choices, object{"id": j + 1, "text": c.Text})
+	}
+	input := object{"candidates": choices, "forecast": r.Forecast, "monday": r.Monday, "category": r.Category}
+	raw, _, e := a.call(ctx, key, model, prompts.Write, input, false, 0)
 	if e != nil {
 		return Result{}, e
 	}
-	var result Result
-	if json.Unmarshal([]byte(raw), &result) != nil {
+	var selection struct {
+		Items []int
+		Style weather.Style
+	}
+	if json.Unmarshal([]byte(raw), &selection) != nil {
 		return Result{}, errEmpty
 	}
 	count := 1
 	if r.Monday {
 		count = 4
 	}
-	result.Items = Filter(ctx, result.Items, sources, r.History, r.Category == quoteCategory, count, a.Read)
-	if len(result.Items) == 0 {
+	items := selectItems(candidates, selection.Items, count)
+	if len(items) == 0 {
 		return Result{}, errEmpty
 	}
-	if !WeatherOK(result.Weather, r.Forecast) {
-		result.Weather = ""
-	}
-	return result, nil
+	return Result{Items: items, Style: selection.Style}, nil
 }

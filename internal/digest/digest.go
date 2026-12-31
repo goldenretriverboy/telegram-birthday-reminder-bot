@@ -55,10 +55,22 @@ type daily struct {
 	attempts                   int
 }
 
-func (s *Service) load(id int64, date string) (daily, error) {
+func place(c store.Chat) weather.Place {
+	return weather.Place{Name: c.City, Lat: c.Lat, Lon: c.Lon, Zone: c.Zone}
+}
+func locationKey(c store.Chat) string {
+	raw, _ := json.Marshal(place(c))
+	return string(raw)
+}
+
+func (s *Service) load(c store.Chat, date string) (daily, error) {
 	var v daily
 	var items string
-	e := s.DB.QueryRow("SELECT category,forecast,phrase,items,attempts FROM research WHERE chat=? AND date=?", id, date).Scan(&v.category, &v.forecast, &v.phrase, &items, &v.attempts)
+	e := s.DB.QueryRow(`SELECT category,
+ CASE WHEN forecast_place=?1 THEN forecast ELSE '' END,
+ CASE WHEN source_version=1 AND forecast_place=?1 AND EXISTS(SELECT 1 FROM credentials WHERE chat=?2 AND enabled=1) THEN phrase ELSE '' END,
+ CASE WHEN source_version=1 THEN items ELSE '[]' END,attempts
+ FROM research WHERE chat=?2 AND date=?3`, locationKey(c), c.ID, date).Scan(&v.category, &v.forecast, &v.phrase, &items, &v.attempts)
 	if errors.Is(e, sql.ErrNoRows) {
 		return daily{}, nil
 	}
@@ -99,7 +111,7 @@ func (s *Service) Prepare(ctx context.Context, c store.Chat, d time.Time, slot i
 	lock.Lock()
 	defer lock.Unlock()
 	date := d.Format(time.DateOnly)
-	v, e := s.load(c.ID, date)
+	v, e := s.load(c, date)
 	if e != nil {
 		return e
 	}
@@ -110,7 +122,7 @@ func (s *Service) Prepare(ctx context.Context, c store.Chat, d time.Time, slot i
 		return e
 	}
 	if slot < 0 {
-		res, e := s.DB.Exec("UPDATE research SET refreshes=refreshes+1 WHERE chat=? AND date=? AND refreshes<3", c.ID, date)
+		res, e := s.DB.Exec("UPDATE research SET refreshes=refreshes+1,phrase='' WHERE chat=? AND date=? AND refreshes<3", c.ID, date)
 		if e != nil {
 			return e
 		}
@@ -119,9 +131,8 @@ func (s *Service) Prepare(ctx context.Context, c store.Chat, d time.Time, slot i
 		}
 	}
 	if s.Weather != nil && (v.forecast == "" || slot < 0) {
-		p := weather.Place{Name: c.City, Lat: c.Lat, Lon: c.Lon, Zone: c.Zone}
-		if f, e := s.Weather.Forecast(ctx, p, d); e == nil && f != "" {
-			if _, e = s.DB.Exec("UPDATE research SET forecast=?,phrase='' WHERE chat=? AND date=?", f, c.ID, date); e != nil {
+		if f, e := s.Weather.Forecast(ctx, place(c), d); e == nil && f != "" {
+			if _, e = s.DB.Exec("UPDATE research SET forecast=?,forecast_place=?,phrase='' WHERE chat=? AND date=?", f, locationKey(c), c.ID, date); e != nil {
 				return e
 			}
 			v.forecast = f
@@ -175,7 +186,7 @@ func (s *Service) Prepare(ctx context.Context, c store.Chat, d time.Time, slot i
 	if e != nil {
 		return e
 	}
-	_, e = s.DB.Exec("UPDATE research SET items=?,phrase=?,category=? WHERE chat=? AND date=?", string(raw), result.Weather, v.category, c.ID, date)
+	_, e = s.DB.Exec("UPDATE research SET items=?,source_version=1,phrase=?,category=? WHERE chat=? AND date=?", string(raw), result.Style.Encode(v.forecast), v.category, c.ID, date)
 	return e
 }
 
@@ -203,27 +214,26 @@ func (s *Service) Compose(ctx context.Context, c store.Chat, d time.Time, ps []b
 	var parts []string
 	var birthday bool
 	if full {
-		v, e := s.load(c.ID, d.Format(time.DateOnly))
+		v, e := s.load(c, d.Format(time.DateOnly))
 		if e != nil {
 			return "", false, e
 		}
 		if v.forecast == "" && s.Weather != nil {
-			v.forecast, _ = s.Weather.Forecast(ctx, weather.Place{Name: c.City, Lat: c.Lat, Lon: c.Lon, Zone: c.Zone}, d)
-		}
-		if v.forecast != "" {
-			text := v.forecast
-			if v.phrase != "" {
-				text = v.phrase
+			if f, err := s.Weather.Forecast(ctx, place(c), d); err == nil {
+				v.forecast = f
 			}
-			parts = append(parts, "Всем привет! ☀️ "+html.EscapeString(text))
+		}
+		if s.Master == nil || s.AI == nil {
+			v.phrase = ""
+		}
+		if opening := weather.Opening(v.forecast, v.phrase); opening != "" {
+			parts = append(parts, html.EscapeString(opening))
 		}
 		if len(v.items) > 0 {
 			parts = append(parts, "<b>Интересное дня</b>\n"+research.Render(v.items[:1]))
 			if d.Weekday() == time.Monday && len(v.items) > 1 {
-				parts = append(parts, "<b>За выходные</b>\n"+research.Render(v.items[1:]))
+				parts = append(parts, "<b>К началу недели</b>\n"+research.Render(v.items[1:]))
 			}
-		} else if v.attempts >= 3 && len(parts) > 0 {
-			parts = append(parts, "Интересное сегодня не подгрузилось")
 		}
 	}
 	Sorted(ps, d)

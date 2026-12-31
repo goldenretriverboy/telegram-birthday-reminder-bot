@@ -80,7 +80,7 @@ func configure(t *testing.T, s *Scheduler, c store.Chat, schedule, text string, 
 func TestNoDefaultReminder(t *testing.T) {
 	s, out, _ := fixture(t, "А 10.01", "Б 11.01")
 	s.Tick(context.Background(), stamp("2026-01-10 04:00"))
-	if len(out.messages) != 1 || !strings.Contains(out.messages[0], "🎂") {
+	if len(out.messages) != 1 || !strings.Contains(out.messages[0], "Сегодня день рождения") {
 		t.Fatal(out)
 	}
 }
@@ -118,7 +118,7 @@ func TestIndependentDigestAndReminder(t *testing.T) {
 	ctx := context.Background()
 	configure(t, s, c, "будни 17:00", "Только текст", false)
 	s.Tick(ctx, stamp("2026-01-12 04:00"))
-	if len(out.messages) != 1 || !strings.Contains(out.messages[0], "Скоро") || !strings.Contains(out.messages[0], "🎂") {
+	if len(out.messages) != 1 || !strings.Contains(out.messages[0], "Скоро") || !strings.Contains(out.messages[0], "Сегодня день рождения") {
 		t.Fatal(out)
 	}
 	s.Tick(ctx, stamp("2026-01-12 12:00"))
@@ -248,7 +248,7 @@ func TestMondayPreparedAcrossMidnight(t *testing.T) {
 	c.Minute = 10
 	s.DB.Save(c)
 	date := "2026-01-12"
-	_, e := s.DB.Exec(`INSERT INTO research(chat,date,items,forecast) VALUES(?,?,?,?)`, c.ID, date, `[{"Text":"утро","URL":"https://example.org/1"},{"Text":"суббота","URL":"https://example.org/2"},{"Text":"воскресенье","URL":"https://example.org/3"}]`, "-10 °C")
+	_, e := s.DB.Exec(`INSERT INTO research(chat,date,items,forecast,source_version) VALUES(?,?,?,?,1)`, c.ID, date, `[{"Text":"утро","URL":"https://example.org/1"},{"Text":"суббота","URL":"https://example.org/2"},{"Text":"воскресенье","URL":"https://example.org/3"}]`, "-10 °C")
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -257,7 +257,7 @@ func TestMondayPreparedAcrossMidnight(t *testing.T) {
 		t.Fatal(out)
 	}
 	s.Tick(context.Background(), stamp("2026-01-11 19:10"))
-	if len(out.ids) != 1 || !strings.Contains(out.messages[0], "Интересное дня") || !strings.Contains(out.messages[0], "За выходные") {
+	if len(out.ids) != 1 || !strings.Contains(out.messages[0], "Интересное дня") || !strings.Contains(out.messages[0], "К началу недели") {
 		t.Fatal(out)
 	}
 }

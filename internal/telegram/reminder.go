@@ -24,7 +24,11 @@ func reminderStatus(c store.Chat) string {
 	if !c.Reminder.Enabled {
 		return "выключено"
 	}
-	return c.Reminder.Schedule.String()
+	r := c.Reminder.Effective(c.Minute)
+	if r.WithDigest {
+		return r.Schedule.String() + " · со сводкой"
+	}
+	return r.Schedule.String() + " · отдельно"
 }
 
 func (h *Handler) reminderMenu(ctx context.Context, c store.Chat) {
@@ -41,7 +45,17 @@ func (h *Handler) reminderMenu(ctx context.Context, c store.Chat) {
 	if r.IncludeBirthdays {
 		mode = "Текст и именинники"
 	}
-	summary := fmt.Sprintf("<b>Напоминание группы · %s</b>\nТекст — %s\nРасписание — %s (%s)\n", status, text, r.Schedule, html.EscapeString(c.Zone))
+	delivery := "Отдельно"
+	if r.WithDigest {
+		delivery = "Со сводкой"
+	}
+	summary := fmt.Sprintf("<b>Напоминание группы · %s</b>\nТекст — %s\nРасписание — %s (%s)\n", status, text, r.Effective(c.Minute).Schedule, html.EscapeString(c.Zone))
+	if r.WithDigest {
+		summary += "\nВ дни напоминания отправлю его в час сводки. Если сводки нет, напоминание придёт само."
+		if r.Valid() {
+			summary += fmt.Sprintf(" Для раздельного режима сохранено %02d:%02d.", r.Minute/60, r.Minute%60)
+		}
+	}
 	if r.IncludeBirthdays {
 		summary += "\nДобавлю именинников до следующего напоминания. Если список пуст, сообщение не отправлю."
 	} else {
@@ -50,6 +64,7 @@ func (h *Handler) reminderMenu(ctx context.Context, c store.Chat) {
 	rows := [][]button{
 		{key("Текст", "reminder_text"), key("Расписание", "reminder_schedule")},
 		{key("Формат · "+mode, "reminder_list")},
+		{key("Отправка · "+delivery, "reminder_delivery")},
 	}
 	switch {
 	case r.Enabled:
@@ -75,8 +90,15 @@ func (h *Handler) reminderButton(ctx context.Context, c store.Chat, user int64, 
 		h.ask(ctx, c, user, kind, fmt.Sprintf("Ответьте текстом напоминания для группы, до %d символов.", reminder.MaxText))
 		return
 	case "reminder_schedule":
-		h.ask(ctx, c, user, kind, schedulePrompt+"\nЧасовой пояс — "+html.EscapeString(c.Zone)+".")
+		prompt := schedulePrompt
+		if r.WithDigest {
+			prompt = fmt.Sprintf("В какие дни добавить напоминание к сводке в %02d:%02d? Ответьте: каждый день, будни, день недели (пн–вс) или число месяца (1–31). Если числа нет, выберу последний день месяца.", c.Minute/60, c.Minute%60)
+		}
+		h.ask(ctx, c, user, kind, prompt+"\nЧасовой пояс — "+html.EscapeString(c.Zone)+".")
 		return
+	case "reminder_delivery":
+		r.WithDigest = !r.WithDigest
+		r.Enabled = false
 	case "reminder_list":
 		r.IncludeBirthdays = !r.IncludeBirthdays
 		r.Enabled = false
@@ -105,9 +127,20 @@ func (h *Handler) editReminder(ctx context.Context, c store.Chat, user int64, cm
 		}
 		c.Reminder.Text = text
 	case "reminder_schedule":
+		if c.Reminder.WithDigest {
+			minute := c.Minute
+			if c.Reminder.Valid() {
+				minute = c.Reminder.Minute
+			}
+			arg = fmt.Sprintf("%s %02d:%02d", strings.TrimSpace(arg), minute/60, minute%60)
+		}
 		schedule, err := reminder.Parse(arg)
 		if err != nil {
-			h.ask(ctx, c, user, cmd, "Не удалось разобрать расписание.\n"+schedulePrompt)
+			if c.Reminder.WithDigest {
+				h.ask(ctx, c, user, cmd, "Укажите только дни без времени. Например, будни, ср или 15.")
+			} else {
+				h.ask(ctx, c, user, cmd, "Не удалось разобрать расписание.\n"+schedulePrompt)
+			}
 			return
 		}
 		c.Reminder.Schedule = schedule

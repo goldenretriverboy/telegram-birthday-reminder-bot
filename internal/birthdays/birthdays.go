@@ -95,7 +95,7 @@ func (p Person) Mention() string {
 func (p Person) Greeting(d time.Time) string {
 	age := d.Year() - p.Year
 	if p.Year > 0 && age > 0 && age%5 == 0 {
-		return fmt.Sprintf("🎉 Сегодня у %s юбилей — %d! Поздравляем!", p.Mention(), age)
+		return fmt.Sprintf("Сегодня у %s юбилей — %d! Поздравляем!", p.Mention(), age)
 	}
-	return "🎂 Сегодня день рождения у " + p.Mention() + " — поздравляем!"
+	return "Сегодня день рождения у " + p.Mention() + " — поздравляем!"
 }

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"html"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -21,6 +22,7 @@ type Sender interface {
 }
 
 type Scheduler struct {
+	tickMu sync.Mutex
 	DB     *store.DB
 	Out    Sender
 	Digest *digest.Service
@@ -40,6 +42,9 @@ func (s *Scheduler) Run(ctx context.Context) {
 }
 
 func (s *Scheduler) Tick(ctx context.Context, now time.Time) {
+	// One polling process owns the database. Serialize retries across overlapping ticks.
+	s.tickMu.Lock()
+	defer s.tickMu.Unlock()
 	if e := s.DB.Purge(now); e != nil {
 		slog.Warn("cleanup failed")
 	}
@@ -78,22 +83,15 @@ func (s *Scheduler) tickChat(ctx context.Context, c store.Chat, now time.Time) e
 	if _, e = s.DB.Exec("UPDATE outbox SET status='failed' WHERE chat=? AND date<? AND status='pending'", c.ID, date); e != nil {
 		return e
 	}
-	// A group reminder has its own clock and may be due before today's digest.
-	if r := c.Reminder; r.Due(d) {
-		if err := s.deliver(ctx, c, d, "reminder", func() (string, bool, error) {
-			if !r.IncludeBirthdays {
-				return html.EscapeString(r.Text), false, nil
-			}
-			people, err := s.DB.People(c.ID)
-			if err != nil {
-				return "", false, err
-			}
-			return digest.WithBirthdayList(r.Text, d, r.NextDate(d), people), false, nil
-		}); err != nil {
-			slog.Warn("reminder pending", "chat", c.ID)
+	due := time.Date(d.Year(), d.Month(), d.Day(), c.Minute/60, c.Minute%60, 0, 0, loc)
+	r := c.Reminder.Effective(c.Minute)
+	dailyDue := !d.Before(due) && due.Unix() >= c.ActiveSince
+	reminderDue := r.Due(d)
+	if dailyDue || reminderDue {
+		if err := s.sendDue(ctx, c, d, due, dailyDue, reminderDue); err != nil {
+			return err
 		}
 	}
-	due := time.Date(d.Year(), d.Month(), d.Day(), c.Minute/60, c.Minute%60, 0, 0, loc)
 	// Tomorrow's digest may be prepared before midnight today.
 	for _, target := range []time.Time{due, due.AddDate(0, 0, 1)} {
 		delta := target.Sub(d)
@@ -104,65 +102,118 @@ func (s *Scheduler) tickChat(ctx context.Context, c store.Chat, now time.Time) e
 			}
 		}
 	}
-	if d.Before(due) {
-		return nil
-	}
-	full := !birthdays.Weekend(d) && d.Sub(due) <= 3*time.Hour
-	// Use one key for digest and birthday-only catch-up to avoid greeting twice.
-	return s.deliver(ctx, c, d, "daily", func() (string, bool, error) {
-		ps, err := s.DB.People(c.ID)
-		if err != nil {
-			return "", false, err
-		}
-		return s.Digest.Compose(ctx, c, d, ps, full)
-	})
+	return nil
 }
 
-func (s *Scheduler) deliver(ctx context.Context, c store.Chat, d time.Time, kind string, build func() (string, bool, error)) error {
+// A combined send still owns two independent receipts. A mode/time change
+// or a restart must not resend a part already delivered today.
+func (s *Scheduler) sendDue(ctx context.Context, c store.Chat, d, due time.Time, dailyDue, reminderDue bool) error {
 	date := d.Format(time.DateOnly)
-	var status string
-	e := s.DB.QueryRow("SELECT status FROM outbox WHERE chat=? AND date=? AND kind=?", c.ID, date, kind).Scan(&status)
-	// An empty birthday list is not a delivery. A text-only reminder may still
-	// be configured for later the same day, including on migration day.
-	if e == nil && (status == "sent" || (kind == "daily" && status == "failed")) {
+	var dailyDone, reminderDone bool
+	err := s.DB.QueryRow(`SELECT
+ EXISTS(SELECT 1 FROM outbox WHERE chat=?1 AND date=?2 AND kind='daily' AND status IN ('sent','failed')),
+ EXISTS(SELECT 1 FROM outbox WHERE chat=?1 AND date=?2 AND kind='reminder' AND status='sent')`, c.ID, date).Scan(&dailyDone, &reminderDone)
+	if err != nil {
+		return err
+	}
+	dailyDue = dailyDue && !dailyDone
+	reminderDue = reminderDue && !reminderDone
+	if !dailyDue && !reminderDue {
 		return nil
 	}
-	if e != nil && !errors.Is(e, sql.ErrNoRows) {
-		return e
-	}
-	msg, bday, e := build()
-	if e != nil {
-		return e
-	}
-	if msg == "" {
-		if kind == "reminder" {
-			return nil
+
+	r := c.Reminder
+	var note string
+	if reminderDue {
+		note = html.EscapeString(r.Text)
+		if r.IncludeBirthdays {
+			ps, e := s.DB.People(c.ID)
+			if e != nil {
+				return e
+			}
+			note = digest.WithBirthdayList(r.Text, d, r.NextDate(d), ps)
 		}
-		// An empty morning should not poll the weather provider every minute.
-		_, e = s.DB.Exec("INSERT OR IGNORE INTO outbox(chat,date,kind,status) VALUES(?,?,?,'failed')", c.ID, date, kind)
-		return e
 	}
-	if _, e = s.DB.Exec("INSERT OR IGNORE INTO outbox(chat,date,kind) VALUES(?,?,?)", c.ID, date, kind); e != nil {
-		return e
+	// An independent reminder is never held up by weather or a failed digest.
+	if note != "" && !r.WithDigest {
+		if e := s.deliver(ctx, c, date, delivery{note: note}); e != nil {
+			slog.Warn("reminder pending", "chat", c.ID)
+		}
+		note = ""
 	}
-	current, e := s.DB.ByID(c.ID)
-	if e != nil || current.State != "active" {
-		return e
+	batch := delivery{note: note}
+	if dailyDue {
+		full := !birthdays.Weekend(d) && d.Sub(due) <= 3*time.Hour
+		ps, e := s.DB.People(c.ID)
+		if e != nil {
+			return e
+		}
+		batch.daily, batch.pin, e = s.Digest.Compose(ctx, c, d, ps, full)
+		if e != nil {
+			// A reminder should still go out if the digest cache is unavailable.
+			slog.Warn("digest composition failed", "chat", c.ID)
+		} else if batch.daily == "" {
+			// Do not re-query the forecast on every tick of an empty morning.
+			_, err = s.DB.Exec("INSERT OR IGNORE INTO outbox(chat,date,kind,status) VALUES(?,?,'daily','failed')", c.ID, date)
+			if err != nil {
+				return err
+			}
+		}
 	}
-	if kind == "reminder" && (current.Reminder != c.Reminder || current.Zone != c.Zone) {
+	return s.deliver(ctx, c, date, batch)
+}
+
+type delivery struct {
+	daily, note string
+	pin         bool
+}
+
+func (s *Scheduler) deliver(ctx context.Context, c store.Chat, date string, b delivery) error {
+	var texts, kinds []string
+	if b.daily != "" {
+		texts = append(texts, b.daily)
+		kinds = append(kinds, "daily")
+	}
+	if b.note != "" {
+		texts = append(texts, b.note)
+		kinds = append(kinds, "reminder")
+	}
+	if len(kinds) == 0 {
 		return nil
 	}
-	id, e := s.Out.Send(ctx, current.TG, msg)
-	if e != nil {
-		return e
+	current, err := s.DB.ByID(c.ID)
+	if err != nil || current.State != "active" {
+		return err
 	}
-	if _, e = s.DB.Exec("UPDATE outbox SET status='sent',message_id=? WHERE chat=? AND date=? AND kind=?", id, c.ID, date, kind); e != nil {
-		return e
+	if current.City != c.City || current.Lat != c.Lat || current.Lon != c.Lon || current.Zone != c.Zone || current.ActiveSince != c.ActiveSince || current.Minute != c.Minute || current.Reminder != c.Reminder {
+		return nil
 	}
-	if bday && current.Pin && s.Out.Pin(ctx, current.TG, id) == nil {
-		_, e = s.DB.Exec("UPDATE outbox SET unpin=? WHERE chat=? AND date=? AND kind=?", d.AddDate(0, 0, 1).Format(time.DateOnly), c.ID, date, kind)
+	tx, err := s.DB.Begin()
+	if err != nil {
+		return err
 	}
-	return e
+	defer tx.Rollback()
+	for _, kind := range kinds {
+		if _, err = tx.Exec("INSERT OR IGNORE INTO outbox(chat,date,kind) VALUES(?,?,?)", c.ID, date, kind); err != nil {
+			return err
+		}
+	}
+	if err = tx.Commit(); err != nil {
+		return err
+	}
+	// Never hold SQLite locks across a Telegram request.
+	id, err := s.Out.Send(ctx, current.TG, strings.Join(texts, "\n\n"))
+	if err != nil {
+		return err
+	}
+	// One statement commits both marks or neither, including after a retry.
+	if _, err = s.DB.Exec("UPDATE outbox SET status='sent',message_id=? WHERE chat=? AND date=? AND kind IN (?,?)", id, c.ID, date, kinds[0], kinds[len(kinds)-1]); err != nil {
+		return err
+	}
+	if b.pin && current.Pin && s.Out.Pin(ctx, current.TG, id) == nil {
+		_, err = s.DB.Exec("UPDATE outbox SET unpin=date(?, '+1 day') WHERE chat=? AND date=? AND kind='daily'", date, c.ID, date)
+	}
+	return err
 }
 
 func (s *Scheduler) unpin(ctx context.Context, c store.Chat, date string) error {

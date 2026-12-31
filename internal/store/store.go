@@ -18,7 +18,7 @@ import (
 
 type DB struct{ *sql.DB }
 type Chat struct {
-	ID, TG                   int64
+	ID, TG, ActiveSince      int64
 	Title, State, City, Zone string
 	Reminder                 reminder.Reminder
 	Lat, Lon                 float64
@@ -50,7 +50,7 @@ func initDB(db *sql.DB) error {
 	if e := db.QueryRow("PRAGMA user_version").Scan(&v); e != nil {
 		return e
 	}
-	steps := []string{migrations.Initial, migrations.Reminders}
+	steps := []string{migrations.Initial, migrations.Reminders, migrations.CombinedDelivery}
 	if v == len(steps) {
 		return nil
 	}
@@ -71,13 +71,13 @@ func initDB(db *sql.DB) error {
 }
 
 const cols = `id,chat_id,title,state,city,zone,lat,lon,minute,reminders,pin,
- reminder_text,reminder_repeat,reminder_minute,reminder_enabled,reminder_birthdays,reminder_since`
+ reminder_text,reminder_repeat,reminder_minute,reminder_enabled,reminder_birthdays,reminder_since,reminder_with_digest,active_since`
 
 func scan(row interface{ Scan(...any) error }) (Chat, error) {
 	var c Chat
 	r := &c.Reminder
 	e := row.Scan(&c.ID, &c.TG, &c.Title, &c.State, &c.City, &c.Zone, &c.Lat, &c.Lon, &c.Minute, &c.Reminders, &c.Pin,
-		&r.Text, &r.Repeat, &r.Minute, &r.Enabled, &r.IncludeBirthdays, &r.Since)
+		&r.Text, &r.Repeat, &r.Minute, &r.Enabled, &r.IncludeBirthdays, &r.Since, &r.WithDigest, &c.ActiveSince)
 	return c, e
 }
 
@@ -112,7 +112,11 @@ func (s *DB) Chats(active bool) ([]Chat, error) {
 }
 
 func (s *DB) State(id int64, state string, at int64) error {
-	return changed(s.Exec("UPDATE chats SET state=?,removed_at=? WHERE id=? AND state!='removed'", state, at, id))
+	// Only an actual transition to active sets the lower bound for scheduled sends.
+	return changed(s.Exec(`UPDATE chats SET state=?1,
+ removed_at=CASE WHEN ?1='removed' THEN ?2 ELSE 0 END,
+ active_since=CASE WHEN ?1='active' AND state!='active' THEN ?2 ELSE active_since END
+ WHERE id=?3 AND state!='removed'`, state, at, id))
 }
 
 func (s *DB) Save(c Chat) error {
@@ -124,8 +128,8 @@ func (s *DB) SaveReminder(id int64, r reminder.Reminder) error {
 		return errors.New("incomplete reminder")
 	}
 	return changed(s.Exec(`UPDATE chats SET reminder_text=?,reminder_repeat=?,reminder_minute=?,
- reminder_enabled=?,reminder_birthdays=?,reminder_since=? WHERE id=? AND state='active'`,
-		r.Text, r.Repeat, r.Minute, r.Enabled, r.IncludeBirthdays, r.Since, id))
+ reminder_enabled=?,reminder_birthdays=?,reminder_since=?,reminder_with_digest=? WHERE id=? AND state='active'`,
+		r.Text, r.Repeat, r.Minute, r.Enabled, r.IncludeBirthdays, r.Since, r.WithDigest, id))
 }
 
 func (s *DB) Migrate(old, newID int64) error {
