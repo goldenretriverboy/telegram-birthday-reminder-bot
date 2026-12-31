@@ -238,10 +238,9 @@ func (s *Service) Compose(ctx context.Context, c store.Chat, d time.Time, ps []b
 	return strings.Join(parts, "\n\n"), birthday, nil
 }
 
-func Collection(c store.Chat, d time.Time, ps []birthdays.Person) string {
-	lines := []string{html.EscapeString(c.Collection)}
+func WithBirthdayList(text string, d, end time.Time, ps []birthdays.Person) string {
+	lines := []string{html.EscapeString(text)}
 	Sorted(ps, d)
-	end := time.Date(d.Year(), d.Month()+1, 10, 0, 0, 0, 0, d.Location())
 	for _, p := range ps {
 		if date := p.Next(d); date.Before(end) {
 			lines = append(lines, date.Format("02.01")+" — "+p.Mention())

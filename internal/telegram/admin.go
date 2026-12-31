@@ -8,7 +8,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/go-telegram/bot/models"
 
@@ -44,11 +43,12 @@ func (h *Handler) settings(ctx context.Context, c store.Chat) {
 		}
 		return "выкл"
 	}
-	summary := fmt.Sprintf("<b>%s</b> · %02d:%02d (%s)\nСбор — %s\nКлюч OpenAI — %s", html.EscapeString(c.City), c.Minute/60, c.Minute%60, html.EscapeString(c.Zone), html.EscapeString(c.Collection), status)
+	summary := fmt.Sprintf("<b>%s</b> · %s\nСводка в %02d:%02d\nНапоминание группы — %s\nКлюч OpenAI — %s", html.EscapeString(c.City), html.EscapeString(c.Zone), c.Minute/60, c.Minute%60, reminderStatus(c), status)
 	h.menu(ctx, c.TG, summary,
-		[]button{key("Время", "time"), key("Город", "city")},
-		[]button{key("Напоминания · "+flag(c.Reminders), "reminders"), key("Закрепление · "+flag(c.Pin), "pin")},
-		[]button{key("Текст сбора", "collection"), key("Ключ OpenAI", "setup")})
+		[]button{key("Время сводки", "time"), key("Город", "city")},
+		[]button{key("Заранее о днях рождения · "+flag(c.Reminders), "reminders")},
+		[]button{key("Напоминание группы", "reminder")},
+		[]button{key("Закрепление · "+flag(c.Pin), "pin"), key("Ключ OpenAI", "setup")})
 }
 
 func (h *Handler) admin(ctx context.Context, c store.Chat, user int64, cmd, arg string, now time.Time) {
@@ -108,12 +108,9 @@ func (h *Handler) admin(ctx context.Context, c store.Chat, user int64, cmd, arg 
 			return
 		}
 		c.Minute = d.Hour()*60 + d.Minute()
-	case "collection":
-		if utf8.RuneCountInString(arg) > 700 {
-			say("Текст должен быть не длиннее 700 символов.")
-			return
-		}
-		c.Collection = arg
+	case "reminder_text", "reminder_schedule":
+		h.editReminder(ctx, c, user, cmd, arg)
+		return
 	default:
 		return
 	}
@@ -179,8 +176,14 @@ func (h *Handler) Button(ctx context.Context, chat models.Chat, user int64, data
 	case "setup":
 		h.admin(ctx, c, user, "/setup", "", now)
 		return
-	case "city", "time", "collection":
-		prompt := map[string]string{"city": "Укажите город. Часовой пояс обновится вместе с ним.", "time": "Во сколько отправлять сводку? Укажите ЧЧ:ММ.", "collection": "Укажите текст напоминания о сборе."}
+	case "settings":
+		h.settings(ctx, c)
+		return
+	case "reminder", "collection", "reminder_text", "reminder_schedule", "reminder_list", "reminder_on", "reminder_off":
+		h.reminderButton(ctx, c, user, kind, now)
+		return
+	case "city", "time":
+		prompt := map[string]string{"city": "Укажите город. Часовой пояс обновится вместе с ним.", "time": "Во сколько отправлять сводку? Укажите ЧЧ:ММ."}
 		h.ask(ctx, c, user, kind, prompt[kind])
 		return
 	case "pin":

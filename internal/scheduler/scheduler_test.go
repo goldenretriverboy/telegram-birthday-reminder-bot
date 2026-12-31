@@ -9,6 +9,7 @@ import (
 
 	"github.com/goldenretriverboy/telegram-birthday-reminder-bot/internal/birthdays"
 	"github.com/goldenretriverboy/telegram-birthday-reminder-bot/internal/digest"
+	"github.com/goldenretriverboy/telegram-birthday-reminder-bot/internal/reminder"
 	"github.com/goldenretriverboy/telegram-birthday-reminder-bot/internal/research"
 	"github.com/goldenretriverboy/telegram-birthday-reminder-bot/internal/secrets"
 	"github.com/goldenretriverboy/telegram-birthday-reminder-bot/internal/store"
@@ -63,8 +64,98 @@ func stamp(s string) time.Time {
 	return d
 }
 
+func configure(t *testing.T, s *Scheduler, c store.Chat, schedule, text string, birthdays bool) reminder.Reminder {
+	t.Helper()
+	rule, err := reminder.Parse(schedule)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := reminder.Reminder{Schedule: rule, Text: text, Enabled: true, IncludeBirthdays: birthdays}
+	if err = s.DB.SaveReminder(c.ID, r); err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+func TestNoDefaultReminder(t *testing.T) {
+	s, out, _ := fixture(t, "А 10.01", "Б 11.01")
+	s.Tick(context.Background(), stamp("2026-01-10 04:00"))
+	if len(out.messages) != 1 || !strings.Contains(out.messages[0], "🎂") {
+		t.Fatal(out)
+	}
+}
+
+func TestStandaloneReminder(t *testing.T) {
+	s, out, c := fixture(t)
+	ctx := context.Background()
+	configure(t, s, c, "вс 07:25", "<чай> & кофе", false)
+	other, e := s.DB.Join(-2, "B")
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e = s.DB.State(other.ID, "active", 0); e != nil {
+		t.Fatal(e)
+	}
+	for _, at := range []string{"2026-01-10 02:25", "2026-01-11 02:24"} {
+		s.Tick(ctx, stamp(at))
+	}
+	if len(out.ids) != 0 {
+		t.Fatal("early", out)
+	}
+	out.fail = true
+	s.Tick(ctx, stamp("2026-01-11 02:25"))
+	out.fail = false
+	for _, at := range []string{"2026-01-11 02:26", "2026-01-11 02:27", "2026-01-11 04:00"} {
+		s.Tick(ctx, stamp(at))
+	}
+	if len(out.ids) != 1 || out.ids[0] != c.TG || out.pinned != 0 || out.messages[0] != "&lt;чай&gt; &amp; кофе" {
+		t.Fatal(out)
+	}
+}
+
+func TestIndependentDigestAndReminder(t *testing.T) {
+	s, out, c := fixture(t, "А 12.01", "Б 13.01")
+	ctx := context.Background()
+	configure(t, s, c, "будни 17:00", "Только текст", false)
+	s.Tick(ctx, stamp("2026-01-12 04:00"))
+	if len(out.messages) != 1 || !strings.Contains(out.messages[0], "Скоро") || !strings.Contains(out.messages[0], "🎂") {
+		t.Fatal(out)
+	}
+	s.Tick(ctx, stamp("2026-01-12 12:00"))
+	s.Tick(ctx, stamp("2026-01-12 12:01"))
+	if len(out.messages) != 2 || out.messages[1] != "Только текст" || out.pinned != 1 {
+		t.Fatal(out)
+	}
+}
+
+func TestCancelPending(t *testing.T) {
+	s, out, c := fixture(t)
+	r := configure(t, s, c, "каждый день 08:00", "Текст", false)
+	out.fail = true
+	s.Tick(context.Background(), stamp("2026-01-11 03:00"))
+	r.Enabled = false
+	if err := s.DB.SaveReminder(c.ID, r); err != nil {
+		t.Fatal(err)
+	}
+	out.fail = false
+	s.Tick(context.Background(), stamp("2026-01-11 03:01"))
+	if len(out.ids) != 0 {
+		t.Fatal(out)
+	}
+}
+
+func TestBirthdayListFollowsSchedule(t *testing.T) {
+	s, out, c := fixture(t, "А 31.01", "Б 27.02", "В 28.02")
+	configure(t, s, c, "31 07:50", "Планы", true)
+	s.Tick(context.Background(), stamp("2026-01-31 02:50"))
+	if len(out.ids) != 1 || !strings.Contains(out.messages[0], "31.01") || !strings.Contains(out.messages[0], "27.02") || strings.Contains(out.messages[0], "28.02") {
+		t.Fatal(out)
+	}
+}
+
 func TestWeekendAndRetry(t *testing.T) {
 	s, out, c := fixture(t, "А 10.01", "Б 09.02", "В 10.02", "Г 09.01")
+	configure(t, s, c, "10 09:00", "Именинники", true)
 	c.Pin = true
 	s.DB.Save(c)
 	now := stamp("2026-01-10 04:00")
@@ -200,5 +291,75 @@ func TestPreparationSlots(t *testing.T) {
 		if ai.attempts != want {
 			t.Fatalf("minute %d got %d", delta, ai.attempts)
 		}
+	}
+}
+
+func TestSwitchFromEmptyListToStandalone(t *testing.T) {
+	s, out, c := fixture(t)
+	configure(t, s, c, "вс 08:00", "Праздники", true)
+	s.Tick(context.Background(), stamp("2026-01-11 03:00"))
+	if len(out.ids) > 0 {
+		t.Fatal(out)
+	}
+	configure(t, s, c, "вс 10:00", "Встреча", false)
+	s.Tick(context.Background(), stamp("2026-01-11 05:00"))
+	if len(out.ids) != 1 || out.messages[0] != "Встреча" {
+		t.Fatal(out)
+	}
+}
+
+func TestReminderRestartAndReschedule(t *testing.T) {
+	ctx := context.Background()
+	path := t.TempDir() + "/group.db"
+	out := &sink{}
+	open := func() *Scheduler {
+		t.Helper()
+		db, err := store.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &Scheduler{DB: db, Out: out, Digest: &digest.Service{DB: db}}
+	}
+	s := open()
+	c, err := s.DB.Join(-1, "Group")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = s.DB.State(c.ID, "active", 0); err != nil {
+		t.Fatal(err)
+	}
+	c.Zone = "UTC"
+	if err = s.DB.Save(c); err != nil {
+		t.Fatal(err)
+	}
+	configure(t, s, c, "каждый день 18:00", "Первая версия", false)
+	if err = s.DB.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	s = open()
+	s.Tick(ctx, stamp("2026-01-10 17:59"))
+	if len(out.messages) != 0 {
+		t.Fatal("wrong timezone", out)
+	}
+	s.Tick(ctx, stamp("2026-01-10 18:00"))
+	if len(out.messages) != 1 || out.messages[0] != "Первая версия" {
+		t.Fatal(out)
+	}
+	if err = s.DB.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	s = open()
+	defer s.DB.Close()
+	s.Tick(ctx, stamp("2026-01-10 18:01"))
+	configure(t, s, c, "каждый день 19:00", "Новая версия", false)
+	s.Tick(ctx, stamp("2026-01-10 19:00"))
+	if len(out.messages) != 1 {
+		t.Fatal("duplicate after restarting or editing", out)
+	}
+	s.Tick(ctx, stamp("2026-01-11 19:00"))
+	if len(out.messages) != 2 || out.messages[1] != "Новая версия" {
+		t.Fatal(out)
 	}
 }

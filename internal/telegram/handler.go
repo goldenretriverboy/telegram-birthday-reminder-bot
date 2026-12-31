@@ -79,7 +79,7 @@ const help = `<b>Дни рождения</b>
 /list — ближайшие даты
 
 <b>Для администраторов</b>
-/settings — время, город, напоминания, сбор и закрепление
+/settings — сводка, дни рождения и напоминание группы
 /digest — сводка, /digest new — обновить до трёх раз в день
 /setup — подключить OpenAI в личном чате
 /forget — удалить данные с подтверждением
@@ -130,12 +130,22 @@ func (h *Handler) Message(ctx context.Context, m *models.Message) {
 	}
 	actor := m.From.ID
 	text := strings.TrimSpace(m.Text)
-	if text == "" {
+	var cmd, arg string
+	// A reply to the text prompt is literal, even if it starts with a bot command.
+	if reply := m.ReplyToMessage; group(m.Chat) && reply != nil && reply.From != nil && reply.From.ID == h.Self {
+		id, action, err := h.DB.TakeDialog(actor, replyToken(tg, reply.ID), time.Now())
+		if err == nil {
+			c, err := h.DB.Chat(tg)
+			if err != nil || id != c.ID || c.State != "active" {
+				return
+			}
+			cmd, arg = action, text
+		}
+	}
+	if text == "" && cmd != "reminder_text" && cmd != "reminder_schedule" {
 		return
 	}
-	cmd := ""
-	arg := ""
-	if strings.HasPrefix(text, "/") {
+	if cmd != "reminder_text" && strings.HasPrefix(text, "/") {
 		first := strings.Fields(text)[0]
 		arg = strings.TrimSpace(text[len(first):])
 		var target string
@@ -148,22 +158,8 @@ func (h *Handler) Message(ctx context.Context, m *models.Message) {
 		h.private(ctx, m, cmd, arg)
 		return
 	}
-	if !group(m.Chat) {
+	if !group(m.Chat) || cmd == "" {
 		return
-	}
-	if cmd == "" {
-		if m.ReplyToMessage == nil || m.ReplyToMessage.From == nil || m.ReplyToMessage.From.ID != h.Self {
-			return
-		}
-		id, a, e := h.DB.TakeDialog(actor, replyToken(tg, m.ReplyToMessage.ID), time.Now())
-		if e != nil {
-			return
-		}
-		c, e := h.DB.Chat(tg)
-		if e != nil || id != c.ID || c.State != "active" {
-			return
-		}
-		cmd, arg = a, text
 	}
 	if !h.limits.allow(actor, time.Now()) {
 		return
@@ -191,7 +187,7 @@ func (h *Handler) Message(ctx context.Context, m *models.Message) {
 		h.say(ctx, tg, help)
 	case "/add", "/edit", "/remove", "/list":
 		h.people(ctx, c, m, cmd, arg, now)
-	case "/settings", "/setup", "/forget", "/digest", "time", "city", "collection":
+	case "/settings", "/setup", "/forget", "/digest", "time", "city", "reminder_text", "reminder_schedule":
 		if !h.API.Admin(ctx, tg, actor) {
 			h.say(ctx, tg, denied)
 			return

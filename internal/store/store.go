@@ -12,16 +12,18 @@ import (
 	_ "modernc.org/sqlite"
 
 	"github.com/goldenretriverboy/telegram-birthday-reminder-bot/internal/birthdays"
+	"github.com/goldenretriverboy/telegram-birthday-reminder-bot/internal/reminder"
 	"github.com/goldenretriverboy/telegram-birthday-reminder-bot/migrations"
 )
 
 type DB struct{ *sql.DB }
 type Chat struct {
-	ID, TG                               int64
-	Title, State, City, Zone, Collection string
-	Lat, Lon                             float64
-	Minute                               int
-	Reminders, Pin                       bool
+	ID, TG                   int64
+	Title, State, City, Zone string
+	Reminder                 reminder.Reminder
+	Lat, Lon                 float64
+	Minute                   int
+	Reminders, Pin           bool
 }
 
 func Open(path string) (*DB, error) {
@@ -48,10 +50,11 @@ func initDB(db *sql.DB) error {
 	if e := db.QueryRow("PRAGMA user_version").Scan(&v); e != nil {
 		return e
 	}
-	if v == 1 {
+	steps := []string{migrations.Initial, migrations.Reminders}
+	if v == len(steps) {
 		return nil
 	}
-	if v != 0 {
+	if v < 0 || v > len(steps) {
 		return errors.New("unsupported schema")
 	}
 	tx, e := db.Begin()
@@ -59,17 +62,22 @@ func initDB(db *sql.DB) error {
 		return e
 	}
 	defer tx.Rollback()
-	if _, e = tx.Exec(migrations.Initial); e != nil {
-		return e
+	for _, step := range steps[v:] {
+		if _, e = tx.Exec(step); e != nil {
+			return e
+		}
 	}
 	return tx.Commit()
 }
 
-const cols = "id,chat_id,title,state,city,zone,collection,lat,lon,minute,reminders,pin"
+const cols = `id,chat_id,title,state,city,zone,lat,lon,minute,reminders,pin,
+ reminder_text,reminder_repeat,reminder_minute,reminder_enabled,reminder_birthdays,reminder_since`
 
 func scan(row interface{ Scan(...any) error }) (Chat, error) {
 	var c Chat
-	e := row.Scan(&c.ID, &c.TG, &c.Title, &c.State, &c.City, &c.Zone, &c.Collection, &c.Lat, &c.Lon, &c.Minute, &c.Reminders, &c.Pin)
+	r := &c.Reminder
+	e := row.Scan(&c.ID, &c.TG, &c.Title, &c.State, &c.City, &c.Zone, &c.Lat, &c.Lon, &c.Minute, &c.Reminders, &c.Pin,
+		&r.Text, &r.Repeat, &r.Minute, &r.Enabled, &r.IncludeBirthdays, &r.Since)
 	return c, e
 }
 
@@ -108,7 +116,16 @@ func (s *DB) State(id int64, state string, at int64) error {
 }
 
 func (s *DB) Save(c Chat) error {
-	return changed(s.Exec("UPDATE chats SET city=?,zone=?,lat=?,lon=?,minute=?,reminders=?,pin=?,collection=? WHERE id=?", c.City, c.Zone, c.Lat, c.Lon, c.Minute, c.Reminders, c.Pin, c.Collection, c.ID))
+	return changed(s.Exec("UPDATE chats SET city=?,zone=?,lat=?,lon=?,minute=?,reminders=?,pin=? WHERE id=?", c.City, c.Zone, c.Lat, c.Lon, c.Minute, c.Reminders, c.Pin, c.ID))
+}
+
+func (s *DB) SaveReminder(id int64, r reminder.Reminder) error {
+	if r.Enabled && !r.Ready() {
+		return errors.New("incomplete reminder")
+	}
+	return changed(s.Exec(`UPDATE chats SET reminder_text=?,reminder_repeat=?,reminder_minute=?,
+ reminder_enabled=?,reminder_birthdays=?,reminder_since=? WHERE id=? AND state='active'`,
+		r.Text, r.Repeat, r.Minute, r.Enabled, r.IncludeBirthdays, r.Since, id))
 }
 
 func (s *DB) Migrate(old, newID int64) error {
@@ -122,7 +139,7 @@ func (s *DB) Migrate(old, newID int64) error {
 	defer tx.Rollback()
 	// The new chat's membership event can precede Telegram's migration messages.
 	// Only discard a pending placeholder, never an already configured chat.
-	_, err = tx.Exec(`DELETE FROM chats WHERE chat_id=? AND state='pending'
+	_, err = tx.Exec(`DELETE FROM chats WHERE chat_id=? AND state='pending' AND reminder_text='' AND reminder_repeat=''
  AND EXISTS (SELECT 1 FROM chats WHERE chat_id=?)
  AND NOT EXISTS (SELECT 1 FROM birthdays WHERE chat=chats.id)
  AND NOT EXISTS (SELECT 1 FROM credentials WHERE chat=chats.id)
