@@ -151,21 +151,25 @@ func paragraphs(r io.Reader) (string, error) {
 				return
 			}
 			switch n.Data {
-			case "article", "main":
-				article = true
-			case "head", "aside", "footer", "header", "nav", "form", "script", "style", "template", "noscript", "dialog", "iframe", "svg":
+			case "head", "aside", "footer", "header", "nav", "form", "script", "style", "template", "noscript", "dialog", "iframe", "svg", "blockquote", "figure", "del", "s", "button", "details", "table":
 				return
-			case "p":
-				if article {
-					var b strings.Builder
-					if inlineText(&b, n) {
-						text := strings.Join(strings.Fields(b.String()), " ")
-						if usable(text) {
-							lines = append(lines, text)
-						}
+			}
+			body, paragraph := editorial(n)
+			article = article || body
+			if article && (paragraph || body) {
+				// A container may itself be one paragraph. Never split a mixed or
+				// unsupported paragraph into smaller, potentially misleading pieces.
+				var b strings.Builder
+				if inlineText(&b, n) {
+					text := strings.Join(strings.Fields(b.String()), " ")
+					if usable(text) {
+						lines = append(lines, text)
 					}
+					return
 				}
-				return
+				if paragraph {
+					return
+				}
 			}
 		}
 		for child := n.FirstChild; child != nil; child = child.NextSibling {
@@ -176,19 +180,62 @@ func paragraphs(r io.Reader) (string, error) {
 	return strings.Join(lines, "\n"), nil
 }
 
+// Accept exact structural markers, not arbitrary divs or partial class names.
+func editorial(n *parser.Node) (body, paragraph bool) {
+	switch n.Data {
+	case "p":
+		paragraph = true
+	case "article", "main":
+		body = true
+	case "div", "section": // publishers also use schema.org, ARIA and named containers
+	default:
+		return false, false
+	}
+	for _, a := range n.Attr {
+		switch a.Key {
+		case "itemprop":
+			body = body || slices.Contains(strings.Fields(a.Val), "articleBody")
+		case "role":
+			switch a.Val {
+			case "main", "article":
+				body = true
+			case "paragraph":
+				paragraph = true
+			}
+		case "class", "id":
+			for _, token := range strings.Fields(strings.ToLower(a.Val)) {
+				switch token {
+				case "article-body", "article__body", "article_body", "article-text", "article__text", "article-content", "article__content", "entry-content", "post-content", "news-text", "news__text", "news-detail__text":
+					body = true
+				case "article__paragraph", "article-paragraph", "news__paragraph":
+					paragraph = true
+				}
+			}
+		}
+	}
+	return body, paragraph
+}
+
 func excluded(n *parser.Node) bool {
 	for _, a := range n.Attr {
 		switch a.Key {
 		case "hidden", "inert", "style":
 			return true
+		case "role":
+			switch strings.ToLower(a.Val) {
+			case "navigation", "complementary", "banner", "contentinfo", "dialog", "menu":
+				return true
+			}
 		case "aria-hidden":
-			if a.Val == "true" {
+			if strings.EqualFold(a.Val, "true") {
 				return true
 			}
 		case "class", "id":
 			s := strings.ToLower(a.Val)
-			if strings.Contains(s, "comment") || strings.Contains(s, "hidden") || strings.Contains(s, "advert") {
-				return true
+			for _, marker := range []string{"comment", "hidden", "advert", "related", "recommend", "promo", "sidebar", "share"} {
+				if strings.Contains(s, marker) {
+					return true
+				}
 			}
 		}
 	}
@@ -202,7 +249,7 @@ func inlineText(b *strings.Builder, n *parser.Node) bool {
 			b.WriteString(c.Data)
 		case parser.ElementNode:
 			switch c.Data {
-			case "b", "strong", "i", "em", "span", "a":
+			case "b", "strong", "i", "em", "span", "a", "mark", "time", "abbr":
 				if excluded(c) || !inlineText(b, c) {
 					return false
 				}
@@ -223,43 +270,57 @@ func usable(s string) bool {
 	return n >= 4 && n <= 25 && utf8.RuneCountInString(s) <= 220 && prose.MatchString(s) && !embeddedLink.MatchString(s) && !strings.Contains(s, "...")
 }
 
+type extraction struct {
+	items                             []Item
+	reads, pages, blocked, duplicates int
+}
+
 // Only server-side reads can produce candidates. Never pass the generated
 // search summary, snippets or URLs from the writer to the renderer.
-func collect(ctx context.Context, sources []string, history []Item, read Reader) []Item {
+func collect(ctx context.Context, sources []string, history []Item, read Reader) extraction {
 	seen := map[string]bool{}
 	for _, i := range history {
 		seen[canonical(i.URL)] = true
 		seen[norm(i.Text)] = true
 	}
-	var items []Item
-	reads := 0
+	var result extraction
 	for _, raw := range sources {
-		if reads >= 8 || ctx.Err() != nil {
+		if result.reads >= 8 || ctx.Err() != nil {
 			break
 		}
-		if !articleURL(raw) || seen[canonical(raw)] {
+		if !articleURL(raw) {
+			result.blocked++
+			continue
+		}
+		if seen[canonical(raw)] {
+			result.duplicates++
 			continue
 		}
 		seen[canonical(raw)] = true
-		reads++
+		result.reads++
 		page, e := read(ctx, raw)
 		if e != nil {
 			continue
 		}
+		result.pages++
 		taken := 0
 		for line := range strings.SplitSeq(page, "\n") {
-			if !usable(line) || seen[norm(line)] {
+			if !usable(line) {
+				continue
+			}
+			if seen[norm(line)] {
+				result.duplicates++
 				continue
 			}
 			seen[norm(line)] = true
-			items = append(items, Item{URL: raw, Text: line})
+			result.items = append(result.items, Item{URL: raw, Text: line})
 			taken++
 			if taken == 3 {
 				break
 			}
 		}
 	}
-	return items
+	return result
 }
 
 func selectItems(items []Item, ids []int, limit int) []Item {

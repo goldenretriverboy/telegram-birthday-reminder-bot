@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"math/rand/v2"
 	"net/http"
 	"strings"
@@ -29,6 +30,7 @@ func Category(previous string) string {
 type Request struct {
 	Date, Category, Forecast string
 	Monday                   bool
+	Manual                   bool
 	History                  []Item
 }
 
@@ -38,9 +40,10 @@ type Result struct {
 }
 
 type Usage struct {
-	Input    int64 `json:"input_tokens"`
-	Output   int64 `json:"output_tokens"`
-	Searches int   `json:"-"`
+	Stage    string `json:"-"`
+	Input    int64  `json:"input_tokens"`
+	Output   int64  `json:"output_tokens"`
+	Searches int    `json:"-"`
 }
 
 type API struct {
@@ -51,10 +54,13 @@ type API struct {
 
 var ErrRejected = errors.New("key rejected")
 var errEmpty = errors.New("no verified results")
+var errIncomplete = errors.New("incomplete response")
+var errNoSources = errors.New("missing search sources")
+var errNoText = errors.New("missing response text")
 
 type object = map[string]any
 
-func (a API) call(ctx context.Context, key, model, instructions string, input object, search bool, limit int) (string, []string, error) {
+func (a API) call(ctx context.Context, key, model, instructions string, input object, stage string, limit int) (string, []string, error) {
 	if key == "" {
 		return "", nil, ErrRejected
 	}
@@ -67,7 +73,7 @@ func (a API) call(ctx context.Context, key, model, instructions string, input ob
 		return "", nil, e
 	}
 	body := object{"model": model, "store": false, "instructions": instructions, "input": string(raw), "max_output_tokens": 6500}
-	if search {
+	if limit > 0 {
 		body["tools"] = []object{{"type": "web_search"}}
 		body["tool_choice"] = "required"
 		body["include"] = []string{"web_search_call.action.sources"}
@@ -103,6 +109,12 @@ func (a API) call(ctx context.Context, key, model, instructions string, input ob
 		if errors.As(e, &apiErr) && apiErr.StatusCode == 401 {
 			return "", nil, ErrRejected
 		}
+		if errors.Is(e, context.DeadlineExceeded) {
+			return "", nil, context.DeadlineExceeded
+		}
+		if errors.Is(e, context.Canceled) {
+			return "", nil, context.Canceled
+		}
 		return "", nil, errors.New("OpenAI request failed")
 	}
 	var text strings.Builder
@@ -123,17 +135,24 @@ func (a API) call(ctx context.Context, key, model, instructions string, input ob
 			}
 		}
 	}
+	response.Usage.Stage = stage
 	if a.Observe != nil {
 		a.Observe(response.Usage)
 	}
-	if response.Status != "completed" || text.Len() == 0 || search && len(sources) == 0 {
-		return "", nil, errEmpty
+	if response.Status != "completed" {
+		return "", sources, errIncomplete
+	}
+	if limit > 0 && len(sources) == 0 {
+		return "", nil, errNoSources
+	}
+	if text.Len() == 0 {
+		return "", sources, errNoText
 	}
 	return text.String(), sources, nil
 }
 
 func (a API) Probe(ctx context.Context, key, model string) error {
-	_, _, e := a.call(ctx, key, model, "Найди официальный сайт Open-Meteo. Дай только ссылку с источником.", object{"site": "Open-Meteo"}, true, 1)
+	_, _, e := a.call(ctx, key, model, "Найди официальный сайт Open-Meteo. Дай только ссылку с источником.", object{"site": "Open-Meteo"}, "probe", 1)
 	return e
 }
 
@@ -152,12 +171,39 @@ func (a API) Generate(ctx context.Context, key, model string, r Request) (Result
 		}
 	}
 	data := object{"date": r.Date, "monday": r.Monday, "category": r.Category, "exclude": topics, "publishers": publishers}
-	_, sources, e := a.call(ctx, key, model, prompts.Search, data, true, 6)
+	start := time.Now()
+	stage, reason := "search", "ok"
+	var scan extraction
+	selected := 0
+	_, sources, e := a.call(ctx, key, model, prompts.Search, data, stage, 6)
+	// One record per attempt, even on early returns. Never log raw errors,
+	// URLs, prompts, identifiers or any other provider/user-supplied strings.
+	defer func() {
+		slog.Info("Digest research", "manual_refresh", r.Manual, "stage", stage, "reason", reason,
+			"sources", len(sources), "blocked", scan.blocked, "duplicates", scan.duplicates,
+			"read_attempts", scan.reads, "pages", scan.pages, "candidates", len(scan.items), "selected", selected,
+			"elapsed_ms", time.Since(start).Milliseconds())
+	}()
 	if e != nil {
+		reason = failureReason(e)
 		return Result{}, e
 	}
-	candidates := collect(ctx, sources, r.History, a.Read)
+	stage = "extract"
+	scan = collect(ctx, sources, r.History, a.Read)
+	candidates := scan.items
+	if ctx.Err() != nil {
+		reason = failureReason(ctx.Err())
+		return Result{}, ctx.Err()
+	}
 	if len(candidates) == 0 {
+		switch {
+		case scan.reads == 0:
+			reason = "no_eligible_sources"
+		case scan.pages == 0:
+			reason = "pages_unavailable"
+		default:
+			reason = "no_paragraphs"
+		}
 		return Result{}, errEmpty
 	}
 	var choices []object
@@ -165,15 +211,18 @@ func (a API) Generate(ctx context.Context, key, model string, r Request) (Result
 		choices = append(choices, object{"id": j + 1, "text": c.Text})
 	}
 	input := object{"candidates": choices, "forecast": r.Forecast, "monday": r.Monday, "category": r.Category}
-	raw, _, e := a.call(ctx, key, model, prompts.Write, input, false, 0)
+	stage = "selection"
+	raw, _, e := a.call(ctx, key, model, prompts.Write, input, stage, 0)
 	if e != nil {
+		reason = failureReason(e)
 		return Result{}, e
 	}
 	var selection struct {
 		Items []int
 		Style weather.Style
 	}
-	if json.Unmarshal([]byte(raw), &selection) != nil {
+	if json.Unmarshal([]byte(raw), &selection) != nil || selection.Items == nil {
+		reason = "invalid_output"
 		return Result{}, errEmpty
 	}
 	count := 1
@@ -181,8 +230,33 @@ func (a API) Generate(ctx context.Context, key, model string, r Request) (Result
 		count = 4
 	}
 	items := selectItems(candidates, selection.Items, count)
+	selected = len(items)
+	if len(selection.Items) == 0 {
+		reason = "empty_selection"
+		return Result{Style: selection.Style}, nil
+	}
 	if len(items) == 0 {
+		reason = "invalid_selection"
 		return Result{}, errEmpty
 	}
 	return Result{Items: items, Style: selection.Style}, nil
+}
+
+func failureReason(err error) string {
+	switch err {
+	case context.DeadlineExceeded:
+		return "timeout"
+	case context.Canceled:
+		return "canceled"
+	case ErrRejected:
+		return "rejected"
+	case errIncomplete:
+		return "incomplete"
+	case errNoSources:
+		return "no_sources"
+	case errNoText:
+		return "no_text"
+	default:
+		return "request_failed"
+	}
 }

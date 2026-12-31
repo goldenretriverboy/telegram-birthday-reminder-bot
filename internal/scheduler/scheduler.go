@@ -63,7 +63,7 @@ func (s *Scheduler) Tick(ctx context.Context, now time.Time) {
 		wg.Go(func() {
 			defer func() { <-workers }()
 			if e := s.tickChat(ctx, c, now); e != nil {
-				slog.Warn("schedule failed", "chat", c.ID)
+				slog.Warn("schedule failed")
 			}
 		})
 	}
@@ -78,7 +78,7 @@ func (s *Scheduler) tickChat(ctx context.Context, c store.Chat, now time.Time) e
 	d := now.In(loc).Truncate(time.Minute)
 	date := d.Format(time.DateOnly)
 	if e = s.unpin(ctx, c, date); e != nil {
-		slog.Warn("unpin failed", "chat", c.ID)
+		slog.Warn("unpin failed")
 	}
 	if _, e = s.DB.Exec("UPDATE outbox SET status='failed' WHERE chat=? AND date<? AND status='pending'", c.ID, date); e != nil {
 		return e
@@ -98,7 +98,7 @@ func (s *Scheduler) tickChat(ctx context.Context, c store.Chat, now time.Time) e
 		if delta > 0 && delta <= 30*time.Minute && !birthdays.Weekend(target) {
 			slot := 1 + int((30*time.Minute-delta)/(10*time.Minute))
 			if e = s.Digest.Prepare(ctx, c, target, slot); e != nil {
-				slog.Warn("preparation failed", "chat", c.ID)
+				slog.Warn("preparation failed")
 			}
 		}
 	}
@@ -137,7 +137,7 @@ func (s *Scheduler) sendDue(ctx context.Context, c store.Chat, d, due time.Time,
 	// An independent reminder is never held up by weather or a failed digest.
 	if note != "" && !r.WithDigest {
 		if e := s.deliver(ctx, c, date, delivery{note: note}); e != nil {
-			slog.Warn("reminder pending", "chat", c.ID)
+			slog.Warn("reminder pending")
 		}
 		note = ""
 	}
@@ -151,7 +151,7 @@ func (s *Scheduler) sendDue(ctx context.Context, c store.Chat, d, due time.Time,
 		batch.daily, batch.pin, e = s.Digest.Compose(ctx, c, d, ps, full)
 		if e != nil {
 			// A reminder should still go out if the digest cache is unavailable.
-			slog.Warn("digest composition failed", "chat", c.ID)
+			slog.Warn("digest composition failed")
 		} else if batch.daily == "" {
 			// Do not re-query the forecast on every tick of an empty morning.
 			_, err = s.DB.Exec("INSERT OR IGNORE INTO outbox(chat,date,kind,status) VALUES(?,?,'daily','failed')", c.ID, date)

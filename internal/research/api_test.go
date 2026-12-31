@@ -1,10 +1,12 @@
 package research
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 	"testing"
@@ -60,7 +62,91 @@ func TestUsage(t *testing.T) {
 	api := API{Observe: func(u Usage) { stats = u }, HTTP: &http.Client{Transport: fakeHTTP(func(*http.Request) (*http.Response, error) {
 		return reply(200, `{"status":"completed","usage":{"input_tokens":15,"output_tokens":8},"output":[{"type":"web_search_call","action":{"sources":[{"url":"https://example.org"}]}},{"type":"message","content":[{"type":"output_text","text":"ok"}]}]}`), nil
 	})}}
-	if e := api.Probe(context.Background(), "test-only", "model"); e != nil || stats.Searches != 1 || stats.Input != 15 || stats.Output != 8 {
+	if e := api.Probe(context.Background(), "test-only", "model"); e != nil || stats.Stage != "probe" || stats.Searches != 1 || stats.Input != 15 || stats.Output != 8 {
 		t.Fatal(stats, e)
+	}
+}
+
+func TestAnonymousResearchReport(t *testing.T) {
+	for _, tc := range []struct {
+		mode, stage, reason                string
+		reads, pages, candidates, selected int
+	}{
+		{"timeout", "search", "timeout", 0, 0, 0, 0},
+		{"rejected", "search", "rejected", 0, 0, 0, 0},
+		{"no-sources", "search", "no_sources", 0, 0, 0, 0},
+		{"untrusted", "extract", "no_eligible_sources", 0, 0, 0, 0},
+		{"unavailable", "extract", "pages_unavailable", 1, 0, 0, 0},
+		{"no-paragraphs", "extract", "no_paragraphs", 1, 1, 0, 0},
+		{"empty-selection", "selection", "empty_selection", 1, 1, 1, 0},
+		{"bad-index", "selection", "invalid_selection", 1, 1, 1, 0},
+		{"error", "selection", "request_failed", 1, 1, 1, 0},
+		{"accepted", "selection", "ok", 1, 1, 1, 1},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			var log bytes.Buffer
+			old := slog.Default()
+			slog.SetDefault(slog.New(slog.NewJSONHandler(&log, nil)))
+			defer slog.SetDefault(old)
+			calls := 0
+			api := API{Read: func(context.Context, string) (string, error) {
+				switch tc.mode {
+				case "unavailable":
+					return "", errors.New("PRIVATE_READ")
+				case "no-paragraphs":
+					return "", nil
+				}
+				return excerpt, nil
+			}, HTTP: &http.Client{Transport: fakeHTTP(func(*http.Request) (*http.Response, error) {
+				calls++
+				if calls == 1 {
+					if tc.mode == "timeout" {
+						return nil, context.DeadlineExceeded
+					}
+					if tc.mode == "rejected" {
+						return reply(401, `{"error":{"message":"PRIVATE_REASON"}}`), nil
+					}
+					sources := `[{"url":"https://nplus1.ru/PRIVATE_URL"}]`
+					if tc.mode == "no-sources" {
+						sources = "[]"
+					}
+					if tc.mode == "untrusted" {
+						sources = `[{"url":"https://example.org/PRIVATE_URL"}]`
+					}
+					return reply(200, `{"status":"completed","output":[{"type":"web_search_call","action":{"sources":`+sources+`}},{"type":"message","content":[{"type":"output_text","text":"PRIVATE_SEARCH"}]}]}`), nil
+				}
+				if tc.mode == "error" {
+					return nil, errors.New("PRIVATE_ERROR")
+				}
+				ids := "[1]"
+				if tc.mode == "empty-selection" {
+					ids = "[]"
+				}
+				if tc.mode == "bad-index" {
+					ids = "[42]"
+				}
+				raw, _ := json.Marshal(`{"items":` + ids + `,"style":{"greeting":"Доброе утро, команда!","tip":""}}`)
+				return reply(200, `{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":`+string(raw)+`}]}]}`), nil
+			})}}
+			res, _ := api.Generate(context.Background(), "PRIVATE_KEY", "PRIVATE_MODEL", Request{Manual: true, Forecast: "PRIVATE_CITY, от 0 до 4 °C", Category: "PRIVATE_TOPIC"})
+			if tc.mode == "empty-selection" && res.Style.Greeting == "" {
+				t.Error("lost independent style")
+			}
+			if len(res.Items) != tc.selected {
+				t.Fatal("unexpected item count")
+			}
+			if strings.Contains(log.String(), "PRIVATE") || strings.Contains(log.String(), excerpt) || strings.Contains(log.String(), "https://") {
+				t.Fatal("diagnostic leaked content")
+			}
+			var rec map[string]any
+			if err := json.Unmarshal(log.Bytes(), &rec); err != nil {
+				t.Fatal(err)
+			}
+			for k, v := range map[string]any{"manual_refresh": true, "stage": tc.stage, "reason": tc.reason, "read_attempts": float64(tc.reads), "pages": float64(tc.pages), "candidates": float64(tc.candidates), "selected": float64(tc.selected)} {
+				if rec[k] != v {
+					t.Errorf("%s: got %v expected %v", k, rec[k], v)
+				}
+			}
+		})
 	}
 }

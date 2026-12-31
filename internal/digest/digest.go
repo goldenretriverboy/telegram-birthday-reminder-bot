@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"html"
+	"log/slog"
 	"sort"
 	"strings"
 	"sync"
@@ -68,7 +69,7 @@ func (s *Service) load(c store.Chat, date string) (daily, error) {
 	var items string
 	e := s.DB.QueryRow(`SELECT category,
  CASE WHEN forecast_place=?1 THEN forecast ELSE '' END,
- CASE WHEN source_version=1 AND forecast_place=?1 AND EXISTS(SELECT 1 FROM credentials WHERE chat=?2 AND enabled=1) THEN phrase ELSE '' END,
+ CASE WHEN forecast_place=?1 AND EXISTS(SELECT 1 FROM credentials WHERE chat=?2 AND enabled=1) THEN phrase ELSE '' END,
  CASE WHEN source_version=1 THEN items ELSE '[]' END,attempts
  FROM research WHERE chat=?2 AND date=?3`, locationKey(c), c.ID, date).Scan(&v.category, &v.forecast, &v.phrase, &items, &v.attempts)
 	if errors.Is(e, sql.ErrNoRows) {
@@ -138,7 +139,14 @@ func (s *Service) Prepare(ctx context.Context, c store.Chat, d time.Time, slot i
 			v.forecast = f
 		}
 	}
-	if s.AI == nil || s.Master == nil || slot == 0 && (v.attempts > 0 || len(v.items) > 0) {
+	if s.AI == nil || s.Master == nil {
+		if slot <= 0 {
+			slog.Info("Digest preparation", "manual_refresh", slot < 0, "reason", "ai_disabled")
+		}
+		return nil
+	}
+	if slot == 0 && (v.attempts > 0 || len(v.items) > 0) {
+		slog.Info("Digest preparation", "manual_refresh", false, "reason", "cached_preview")
 		return nil
 	}
 	var ciphertext []byte
@@ -146,6 +154,9 @@ func (s *Service) Prepare(ctx context.Context, c store.Chat, d time.Time, slot i
 	var actor int64
 	e = s.DB.QueryRow("SELECT ciphertext,model,actor FROM credentials WHERE chat=? AND enabled=1", c.ID).Scan(&ciphertext, &model, &actor)
 	if errors.Is(e, sql.ErrNoRows) {
+		if slot <= 0 {
+			slog.Info("Digest preparation", "manual_refresh", slot < 0, "reason", "no_active_key")
+		}
 		return nil
 	}
 	if e != nil {
@@ -163,12 +174,12 @@ func (s *Service) Prepare(ctx context.Context, c store.Chat, d time.Time, slot i
 		v.category = research.Category(previous)
 	}
 	if slot >= 0 {
-		_, e = s.DB.Exec("UPDATE research SET attempts=?, category=? WHERE chat=? AND date=?", max(slot, 1), v.category, c.ID, date)
+		_, e = s.DB.Exec("UPDATE research SET attempts=?, category=?, phrase='' WHERE chat=? AND date=?", max(slot, 1), v.category, c.ID, date)
 		if e != nil {
 			return e
 		}
 	}
-	result, e := s.AI.Generate(ctx, key, model, research.Request{Date: date, Category: v.category, Forecast: v.forecast, History: history, Monday: d.Weekday() == time.Monday})
+	result, e := s.AI.Generate(ctx, key, model, research.Request{Manual: slot < 0, Date: date, Category: v.category, Forecast: v.forecast, History: history, Monday: d.Weekday() == time.Monday})
 	if errors.Is(e, research.ErrRejected) {
 		res, err := s.DB.Exec("UPDATE credentials SET enabled=0 WHERE chat=? AND ciphertext=?", c.ID, ciphertext)
 		if err != nil {
@@ -179,14 +190,23 @@ func (s *Service) Prepare(ctx context.Context, c store.Chat, d time.Time, slot i
 		}
 		return nil
 	}
-	if e != nil || len(result.Items) == 0 {
+	if e != nil {
 		return nil
+	}
+	phrase := result.Style.Encode(v.forecast)
+	if len(result.Items) == 0 {
+		// Updating the style must not certify legacy items, erase verified items,
+		// or consume the remaining scheduled searches.
+		if phrase != "" {
+			_, e = s.DB.Exec("UPDATE research SET phrase=? WHERE chat=? AND date=? AND forecast_place=? AND forecast=?", phrase, c.ID, date, locationKey(c), v.forecast)
+		}
+		return e
 	}
 	raw, e := json.Marshal(result.Items)
 	if e != nil {
 		return e
 	}
-	_, e = s.DB.Exec("UPDATE research SET items=?,source_version=1,phrase=?,category=? WHERE chat=? AND date=?", string(raw), result.Style.Encode(v.forecast), v.category, c.ID, date)
+	_, e = s.DB.Exec("UPDATE research SET items=?,source_version=1,phrase=?,category=? WHERE chat=? AND date=?", string(raw), phrase, v.category, c.ID, date)
 	return e
 }
 
@@ -212,7 +232,7 @@ func Sorted(ps []birthdays.Person, d time.Time) {
 
 func (s *Service) Compose(ctx context.Context, c store.Chat, d time.Time, ps []birthdays.Person, full bool) (string, bool, error) {
 	var parts []string
-	var birthday bool
+	var birthday, hasOpening bool
 	if full {
 		v, e := s.load(c, d.Format(time.DateOnly))
 		if e != nil {
@@ -226,9 +246,12 @@ func (s *Service) Compose(ctx context.Context, c store.Chat, d time.Time, ps []b
 		if s.Master == nil || s.AI == nil {
 			v.phrase = ""
 		}
-		if opening := weather.Opening(v.forecast, v.phrase); opening != "" {
-			parts = append(parts, html.EscapeString(opening))
+		opening := weather.Opening(d, v.forecast, v.phrase)
+		if opening.Text != "" {
+			hasOpening = true
+			parts = append(parts, html.EscapeString(opening.Text))
 		}
+		slog.Info("Digest composition", "forecast", v.forecast != "", "custom_style", opening.Custom, "advice", opening.Advice, "findings", len(v.items))
 		if len(v.items) > 0 {
 			parts = append(parts, "<b>Интересное дня</b>\n"+research.Render(v.items[:1]))
 			if d.Weekday() == time.Monday && len(v.items) > 1 {
@@ -244,6 +267,10 @@ func (s *Service) Compose(ctx context.Context, c store.Chat, d time.Time, ps []b
 		} else if full && c.Reminders && p.Remind(d) {
 			parts = append(parts, "Скоро день рождения у "+p.Mention()+" — "+p.Next(d).Format("02.01"))
 		}
+	}
+	// A missing forecast must not suppress a greeting or create an empty broadcast.
+	if full && !hasOpening && len(parts) > 0 {
+		parts = append([]string{html.EscapeString(weather.DailyGreeting(d))}, parts...)
 	}
 	return strings.Join(parts, "\n\n"), birthday, nil
 }

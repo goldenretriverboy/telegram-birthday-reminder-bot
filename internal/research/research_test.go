@@ -78,7 +78,7 @@ func TestEvidenceBoundToSource(t *testing.T) {
 			return "", errBlocked
 		}
 	}
-	items := collect(context.Background(), []string{"https://nplus1.ru.evil.example/post", url, url + "#copy", url + "?utm_source=demo", url + "2"}, nil, read)
+	items := collect(context.Background(), []string{"https://nplus1.ru.evil.example/post", url, url + "#copy", url + "?utm_source=demo", url + "2"}, nil, read).items
 	got := selectItems(items, []int{0, 99, -1, 1, 2, 1}, 4)
 	if seen != 2 || len(got) != 1 || got[0].Text != excerpt || got[0].URL != url {
 		t.Fatal(seen, got)
@@ -86,7 +86,7 @@ func TestEvidenceBoundToSource(t *testing.T) {
 	if text := Render(got); !strings.Contains(text, excerpt) || !strings.Contains(text, url) {
 		t.Fatal(text)
 	}
-	if len(collect(context.Background(), []string{url}, got, read)) != 0 || seen != 2 {
+	if len(collect(context.Background(), []string{url}, got, read).items) != 0 || seen != 2 {
 		t.Fatal("duplicate")
 	}
 }
@@ -149,10 +149,44 @@ func TestPageToSelection(t *testing.T) {
 			res.Header.Set("Content-Type", tc.format)
 			return res, nil
 		})}
-		choices := collect(context.Background(), []string{address}, nil, ReadPage)
+		choices := collect(context.Background(), []string{address}, nil, ReadPage).items
 		got := selectItems(choices, []int{1}, 1)
 		if len(got) != tc.want || len(got) > 0 && (got[0].URL != address || got[0].Text != excerpt) {
 			t.Fatal(tc, got)
+		}
+	}
+}
+
+func TestEditorialMarkup(t *testing.T) {
+	for _, format := range []string{
+		`<section itemprop="articleBody"><p>%s</p></section>`,
+		`<div itemprop="articleBody">%s</div>`,
+		`<p itemprop="articleBody">%s</p>`,
+		`<div role="main"><p>%s</p></div>`,
+		`<div role="article"><div role="paragraph">%s</div></div>`,
+		`<div class="page article__body"><div class="article__paragraph">%s</div></div>`,
+		`<section id="news-text"><p><mark>%s</mark></p></section>`,
+		`<div class="entry-content"><p><abbr>%s</abbr></p></div>`,
+	} {
+		got, e := paragraphs(strings.NewReader(strings.Replace(format, "%s", excerpt, 1)))
+		if e != nil || got != excerpt {
+			t.Errorf("format %s: %q %v", format, got, e)
+		}
+	}
+	for _, format := range []string{
+		`<div class="article__body-fake"><p>%s</p></div>`,
+		`<div class="entry-content"><div>%s</div></div>`,
+		`<div role="navigation"><section itemprop="articleBody"><p>%s</p></section></div>`,
+		`<div class="related"><div class="news-text"><p>%s</p></div></div>`,
+		`<article><blockquote><p>%s</p></blockquote></article>`,
+		`<div role="paragraph">%s</div>`,
+		`<main><div role="paragraph"><span hidden>Не</span>%s</div></main>`,
+		`<div itemprop="articleBody"><p>Результат <s>не</s> доказан в эксперименте.</p></div>`,
+		`<div class="news-text"><p>Сначала только часть<br>потом ещё одна часть.</p></div>`,
+		`<div class="news-text" aria-hidden="true"><p>%s</p></div>`,
+	} {
+		if got, _ := paragraphs(strings.NewReader(strings.Replace(format, "%s", excerpt, 1))); got != "" {
+			t.Errorf("accepted %s: %q", format, got)
 		}
 	}
 }

@@ -1,8 +1,10 @@
 package digest
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
@@ -14,6 +16,7 @@ import (
 )
 
 type mock struct {
+	empty    bool
 	forecast string
 	style    weather.Style
 	calls    int
@@ -32,6 +35,9 @@ func (m *mock) Generate(_ context.Context, k, model string, r research.Request) 
 	m.calls++
 	if k != "only-test" || model != "model" || !r.Monday {
 		return research.Result{}, errors.New("bad request")
+	}
+	if m.empty {
+		return research.Result{Style: m.style}, m.err
 	}
 	return research.Result{Style: m.style, Items: []research.Item{{Text: "итог", URL: "https://example.org"}, {Text: "факт", URL: "https://example.org/a"}}}, m.err
 }
@@ -108,7 +114,7 @@ func TestCachedStyleAndFallback(t *testing.T) {
 	original := s.Master
 	s.Master = nil
 	plain, _, e := s.Compose(ctx, c, d, nil, true)
-	if e != nil || strings.Contains(plain, m.style.Tip) || !strings.Contains(plain, forecast) {
+	if e != nil || strings.Contains(plain, m.style.Greeting) || !strings.Contains(plain, m.style.Tip) || !strings.Contains(plain, forecast) {
 		t.Fatal(plain, e)
 	}
 	s.Master = original
@@ -142,5 +148,100 @@ func TestCachedForecastLocation(t *testing.T) {
 	got, _, err := s.Compose(context.Background(), c, d, nil, true)
 	if err != nil || strings.Contains(got, "снег") {
 		t.Fatal(got, err)
+	}
+}
+
+func TestIndependentOpening(t *testing.T) {
+	for _, mode := range []string{"empty", "offline", "no key", "rejected", "invalid style"} {
+		t.Run(mode, func(t *testing.T) {
+			s, m, c, d := setup(t)
+			m.forecast = "Город, от -4 до 2 °C, переменная облачность"
+			m.empty = true
+			switch mode {
+			case "offline":
+				m.err = errors.New("unavailable")
+			case "no key":
+				s.Master = nil
+			case "rejected":
+				m.err = research.ErrRejected
+			case "invalid style":
+				m.style = weather.Style{Greeting: "Завтра +42", Tip: "Возьмите с собой зонт."}
+			}
+			got, err := s.Preview(context.Background(), c, d, true)
+			if err != nil || strings.Count(got, m.forecast) != 1 || !strings.Contains(got, "утро") || !strings.Contains(got, "Шарф") || strings.Contains(got, "Интересное") || strings.Contains(got, "+42") || strings.Contains(got, "зонт") {
+				t.Fatal(got, err)
+			}
+			if m.calls > 1 || mode == "no key" && m.calls != 0 {
+				t.Fatal(m.calls)
+			}
+			again, _, err := s.Compose(context.Background(), c, d, nil, true)
+			if err != nil || got != again {
+				t.Fatal(again, err)
+			}
+		})
+	}
+}
+
+func TestStyleOnlyDoesNotPromoteOldItems(t *testing.T) {
+	s, m, c, d := setup(t)
+	m.forecast = "Город, от 6 до 8 °C, дождь"
+	m.empty = true
+	m.style = weather.Style{Greeting: weather.Greetings()[2]}
+	_, err := s.DB.Exec(`INSERT INTO research(chat,date,items) VALUES(?,?,'[{"Text":"непроверено"}]')`, c.ID, d.Format(time.DateOnly))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, e := s.Preview(context.Background(), c, d, true)
+	if e != nil || !strings.Contains(got, m.style.Greeting) || !strings.Contains(got, "зонт") || strings.Contains(got, "непроверено") {
+		t.Fatal(got, e)
+	}
+	m.empty = false
+	if e = s.Prepare(context.Background(), c, d, 2); e != nil {
+		t.Fatal(e)
+	}
+	got, _, e = s.Compose(context.Background(), c, d, nil, true)
+	if e != nil || !strings.Contains(got, "Интересное") || m.calls != 2 {
+		t.Fatal(got, e, m.calls)
+	}
+}
+
+func TestNoForecastNoAdvice(t *testing.T) {
+	s, m, c, d := setup(t)
+	s.Weather = nil
+	m.style = weather.Style{Greeting: weather.Greetings()[1], Tip: "Возьмите с собой зонт."}
+	got, err := s.Preview(context.Background(), c, d, true)
+	if err != nil || !strings.Contains(got, "утро") || strings.Contains(got, "зонт") || strings.Contains(got, "°C") || !strings.Contains(got, "Интересное") {
+		t.Fatal(got, err)
+	}
+	m.empty = true
+	got, err = s.Preview(context.Background(), c, d.AddDate(0, 0, 7), true)
+	if err != nil || got != "" {
+		t.Fatal(got, err)
+	}
+}
+
+func TestManualDiagnosticsNoIdentifiers(t *testing.T) {
+	s, m, c, d := setup(t)
+	s.Master = nil
+	c.Title = "PRIVATE_GROUP"
+	c.City = "PRIVATE_CITY"
+	m.forecast = c.City + ", от 4 до 7 °C, дождь"
+	var log bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&log, nil)))
+	defer slog.SetDefault(old)
+	got, e := s.Preview(context.Background(), c, d, true)
+	if e != nil || !strings.Contains(got, c.City) {
+		t.Fatal("missing fixture")
+	}
+	for _, forbidden := range []string{"PRIVATE_", "only-test", "дождь", "зонт", "chat", "actor", "user_id"} {
+		if strings.Contains(log.String(), forbidden) {
+			t.Error("sensitive field in diagnostics")
+		}
+	}
+	for _, want := range []string{"ai_disabled", "Digest composition", `"advice":true`, `"findings":0`} {
+		if !strings.Contains(log.String(), want) {
+			t.Error("missing diagnostic", want)
+		}
 	}
 }

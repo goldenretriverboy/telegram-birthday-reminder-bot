@@ -72,7 +72,7 @@ func run() bool {
 	tg := telegram.Client{Bot: b}
 	httpClient := &http.Client{Timeout: 45 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	ai := research.API{HTTP: httpClient, Read: research.ReadPage, Observe: func(u research.Usage) {
-		slog.Info("OpenAI usage", "input_tokens", u.Input, "output_tokens", u.Output, "web_search_calls", u.Searches)
+		slog.Info("OpenAI usage", "stage", u.Stage, "input_tokens", u.Input, "output_tokens", u.Output, "web_search_calls", u.Searches)
 	}}
 	h.API = tg
 	h.Probe = ai

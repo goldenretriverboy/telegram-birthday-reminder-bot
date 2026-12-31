@@ -5,6 +5,7 @@ import (
 	"regexp"
 	"slices"
 	"strconv"
+	"time"
 )
 
 // Style is a choice of predefined phrases, never a generated forecast.
@@ -22,7 +23,7 @@ func Greetings() []string {
 	}
 }
 
-var conditions = regexp.MustCompile(`, от (-?[0-9]+) до (-?[0-9]+) °C(?:, ([а-яё]+))?$`)
+var conditions = regexp.MustCompile(`, от (-?[0-9]+) до (-?[0-9]+) °C(?:, ([а-яё]+(?: [а-яё]+)*))?$`)
 
 func Tips(forecast string) []string {
 	tips := []string{""}
@@ -30,8 +31,12 @@ func Tips(forecast string) []string {
 	if m == nil {
 		return tips
 	}
-	low, err := strconv.Atoi(m[1])
-	if err == nil && low <= 0 {
+	low, lowErr := strconv.Atoi(m[1])
+	high, highErr := strconv.Atoi(m[2])
+	if lowErr != nil || highErr != nil || low > high || low < -100 || high > 100 {
+		return tips
+	}
+	if low <= 0 {
 		tips = append(tips, "Шарф сегодня пригодится.")
 	}
 	if m[3] == "дождь" || m[3] == "морось" {
@@ -52,17 +57,35 @@ func (s Style) Encode(forecast string) string {
 	return string(raw)
 }
 
-func Opening(forecast, raw string) string {
+// Presentation contains only local phrases and the source forecast.
+// Model choices can refine the defaults, but never suppress a relevant tip.
+type Presentation struct {
+	Text           string
+	Custom, Advice bool
+}
+
+func DailyGreeting(day time.Time) string {
+	greetings := Greetings()
+	return greetings[(day.YearDay()-1)%len(greetings)]
+}
+
+func Opening(day time.Time, forecast, raw string) Presentation {
 	if forecast == "" {
-		return ""
+		return Presentation{}
 	}
 	var s Style
-	if json.Unmarshal([]byte(raw), &s) != nil || !s.valid(forecast) {
-		s = Style{Greeting: Greetings()[0]}
+	custom := json.Unmarshal([]byte(raw), &s) == nil && s.valid(forecast)
+	if !custom {
+		s = Style{Greeting: DailyGreeting(day)}
+	}
+	if s.Tip == "" {
+		// Prefer the umbrella if both rain and cold apply. The first option is always empty.
+		tips := Tips(forecast)
+		s.Tip = tips[len(tips)-1]
 	}
 	text := s.Greeting + "\n" + forecast + "."
 	if s.Tip != "" {
 		text += " " + s.Tip
 	}
-	return text
+	return Presentation{Text: text, Custom: custom, Advice: s.Tip != ""}
 }
