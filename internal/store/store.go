@@ -13,6 +13,7 @@ import (
 
 	"github.com/goldenretriverboy/telegram-birthday-reminder-bot/internal/birthdays"
 	"github.com/goldenretriverboy/telegram-birthday-reminder-bot/internal/reminder"
+	"github.com/goldenretriverboy/telegram-birthday-reminder-bot/internal/workdays"
 	"github.com/goldenretriverboy/telegram-birthday-reminder-bot/migrations"
 )
 
@@ -24,6 +25,7 @@ type Chat struct {
 	Lat, Lon                 float64
 	Minute                   int
 	Reminders, Pin           bool
+	Holidays                 bool
 }
 
 func Open(path string) (*DB, error) {
@@ -50,7 +52,7 @@ func initDB(db *sql.DB) error {
 	if e := db.QueryRow("PRAGMA user_version").Scan(&v); e != nil {
 		return e
 	}
-	steps := []string{migrations.Initial, migrations.Reminders, migrations.CombinedDelivery}
+	steps := []string{migrations.Initial, migrations.Reminders, migrations.CombinedDelivery, migrations.Mood, migrations.Holidays}
 	if v == len(steps) {
 		return nil
 	}
@@ -71,13 +73,13 @@ func initDB(db *sql.DB) error {
 }
 
 const cols = `id,chat_id,title,state,city,zone,lat,lon,minute,reminders,pin,
- reminder_text,reminder_repeat,reminder_minute,reminder_enabled,reminder_birthdays,reminder_since,reminder_with_digest,active_since`
+ reminder_text,reminder_repeat,reminder_minute,reminder_enabled,reminder_birthdays,reminder_since,reminder_with_digest,active_since,holidays`
 
 func scan(row interface{ Scan(...any) error }) (Chat, error) {
 	var c Chat
 	r := &c.Reminder
 	e := row.Scan(&c.ID, &c.TG, &c.Title, &c.State, &c.City, &c.Zone, &c.Lat, &c.Lon, &c.Minute, &c.Reminders, &c.Pin,
-		&r.Text, &r.Repeat, &r.Minute, &r.Enabled, &r.IncludeBirthdays, &r.Since, &r.WithDigest, &c.ActiveSince)
+		&r.Text, &r.Repeat, &r.Minute, &r.Enabled, &r.IncludeBirthdays, &r.Since, &r.WithDigest, &c.ActiveSince, &c.Holidays)
 	return c, e
 }
 
@@ -120,7 +122,35 @@ func (s *DB) State(id int64, state string, at int64) error {
 }
 
 func (s *DB) Save(c Chat) error {
-	return changed(s.Exec("UPDATE chats SET city=?,zone=?,lat=?,lon=?,minute=?,reminders=?,pin=? WHERE id=?", c.City, c.Zone, c.Lat, c.Lon, c.Minute, c.Reminders, c.Pin, c.ID))
+	return changed(s.Exec("UPDATE chats SET city=?,zone=?,lat=?,lon=?,minute=?,reminders=?,pin=?,holidays=? WHERE id=?", c.City, c.Zone, c.Lat, c.Lon, c.Minute, c.Reminders, c.Pin, c.Holidays, c.ID))
+}
+
+// Calendar combines the built-in holidays with the group's own corrections.
+func (s *DB) Calendar(c Chat) (workdays.Calendar, error) {
+	cal := workdays.Calendar{Holidays: c.Holidays, Manual: map[string]bool{}}
+	rows, e := s.Query("SELECT date,off FROM daysoff WHERE chat=?", c.ID)
+	if e != nil {
+		return cal, e
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var date string
+		var off bool
+		if e = rows.Scan(&date, &off); e != nil {
+			return cal, e
+		}
+		cal.Manual[date] = off
+	}
+	return cal, rows.Err()
+}
+
+// SetDay stores a manual day off or working day. A nil value removes the correction.
+func (s *DB) SetDay(id int64, date string, off *bool) error {
+	if off == nil {
+		return changed(s.Exec("DELETE FROM daysoff WHERE chat=? AND date=?", id, date))
+	}
+	_, e := s.Exec("INSERT OR REPLACE INTO daysoff(chat,date,off) VALUES(?,?,?)", id, date, *off)
+	return e
 }
 
 func (s *DB) SaveReminder(id int64, r reminder.Reminder) error {
@@ -169,6 +199,9 @@ func (s *DB) Purge(now time.Time) error {
 	}
 	cutoff := now.UTC().AddDate(0, 0, -62).Format(time.DateOnly)
 	if _, e := s.Exec("DELETE FROM research WHERE date<?", cutoff); e != nil {
+		return e
+	}
+	if _, e := s.Exec("DELETE FROM daysoff WHERE date<?", cutoff); e != nil {
 		return e
 	}
 	_, e := s.Exec("DELETE FROM outbox WHERE date<? AND unpin IS NULL", cutoff)

@@ -44,8 +44,10 @@ func (h *Handler) settings(ctx context.Context, c store.Chat) {
 		return "выкл"
 	}
 	summary := fmt.Sprintf("<b>%s</b> · %s\nСводка в %02d:%02d\nНапоминание группы — %s\nКлюч OpenAI — %s", html.EscapeString(c.City), html.EscapeString(c.Zone), c.Minute/60, c.Minute%60, reminderStatus(c), status)
+	summary += "\nПраздники Казахстана — " + flag(c.Holidays)
 	loc, err := time.LoadLocation(c.Zone)
 	if err == nil {
+		summary += daysOff(h.DB, c, time.Now().In(loc))
 		var status string
 		if h.DB.QueryRow("SELECT status FROM outbox WHERE chat=? AND date=? AND kind='daily'", c.ID, time.Now().In(loc).Format(time.DateOnly)).Scan(&status) == nil && status == "sent" {
 			summary += "\nСегодня плановое сообщение уже отправлено. Смена времени не повторит его."
@@ -55,7 +57,67 @@ func (h *Handler) settings(ctx context.Context, c store.Chat) {
 		[]button{key("Время сводки", "time"), key("Город", "city")},
 		[]button{key("Заранее о днях рождения · "+flag(c.Reminders), "reminders")},
 		[]button{key("Напоминание группы", "reminder")},
+		[]button{key("Праздники · "+flag(c.Holidays), "holidays"), key("Выходные дни", "dayoff")},
 		[]button{key("Закрепление · "+flag(c.Pin), "pin"), key("Ключ OpenAI", "setup")})
+}
+
+const dayPrompt = `Какой день поправить? Ответьте одной строкой.
+
+<code>выходной 27.05.2027</code> — сводки не будет, например Курбан-айт или перенос
+<code>рабочий 03.07.2027</code> — рабочая суббота или отменённый праздник
+<code>убрать 27.05.2027</code> — вернуть день как в календаре`
+
+// daysOff lists the nearest holidays and manual days, so the calendar can be checked at a glance.
+func daysOff(db *store.DB, c store.Chat, now time.Time) string {
+	cal, e := db.Calendar(c)
+	if e != nil {
+		return ""
+	}
+	list := cal.Upcoming(now, 120)
+	if len(list) == 0 {
+		return ""
+	}
+	if len(list) > 6 {
+		list = list[:6]
+	}
+	text := "\nБлижайшие особые дни"
+	for _, d := range list {
+		text += "\n" + d.Date.Format("02.01.2006") + " — " + d.Name
+	}
+	return text
+}
+
+// parseDay reads «выходной|рабочий|убрать ДД.ММ.ГГГГ». Without a year the nearest such date is meant.
+func parseDay(arg string, now time.Time) (string, *bool, bool) {
+	f := strings.Fields(strings.ToLower(arg))
+	if len(f) != 2 {
+		return "", nil, false
+	}
+	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+	d, e := time.Parse("02.01.2006", f[1])
+	if e != nil {
+		if d, e = time.Parse("02.01.2006", f[1]+"."+strconv.Itoa(now.Year())); e != nil {
+			return "", nil, false
+		}
+		if d.Before(today) {
+			d = d.AddDate(1, 0, 0)
+		}
+	}
+	if d.Before(today) || d.After(today.AddDate(2, 0, 0)) {
+		return "", nil, false
+	}
+	var off *bool
+	switch f[0] {
+	case "выходной":
+		off = new(bool)
+		*off = true
+	case "рабочий":
+		off = new(bool)
+	case "убрать":
+	default:
+		return "", nil, false
+	}
+	return d.Format(time.DateOnly), off, true
 }
 
 func (h *Handler) admin(ctx context.Context, c store.Chat, user int64, cmd, arg string, now time.Time) {
@@ -80,6 +142,10 @@ func (h *Handler) admin(ctx context.Context, c store.Chat, user int64, cmd, arg 
 		}
 		if msg == "" {
 			msg = "На сегодня нет данных для сводки."
+		}
+		// The note explains what is missing. It is never part of a scheduled message.
+		if note := h.Digest.Diagnosis(c, now); note != "" {
+			msg += "\n\n" + note
 		}
 		if active, e := h.DB.ByID(c.ID); e == nil && active.State == "active" {
 			h.say(ctx, active.TG, msg)
@@ -118,6 +184,18 @@ func (h *Handler) admin(ctx context.Context, c store.Chat, user int64, cmd, arg 
 	case "reminder_text", "reminder_schedule":
 		h.editReminder(ctx, c, user, cmd, arg)
 		return
+	case "dayoff":
+		date, off, ok := parseDay(arg, now)
+		if !ok {
+			say("Не понял. Пример: <code>выходной 27.05.2027</code>. Дата должна быть не в прошлом и не дальше двух лет.")
+			return
+		}
+		if e := h.DB.SetDay(c.ID, date, off); e != nil && off != nil {
+			say(problem)
+			return
+		}
+		h.settings(ctx, c)
+		return
 	default:
 		return
 	}
@@ -126,7 +204,7 @@ func (h *Handler) admin(ctx context.Context, c store.Chat, user int64, cmd, arg 
 		return
 	}
 	if cmd == "city" {
-		if _, e := h.DB.Exec("UPDATE research SET forecast='',phrase='' WHERE chat=? AND date>=?", c.ID, now.AddDate(0, 0, -1).Format(time.DateOnly)); e != nil {
+		if _, e := h.DB.Exec("UPDATE research SET forecast='',phrase='',mood='' WHERE chat=? AND date>=?", c.ID, now.AddDate(0, 0, -1).Format(time.DateOnly)); e != nil {
 			say(problem)
 			return
 		}
@@ -189,14 +267,16 @@ func (h *Handler) Button(ctx context.Context, chat models.Chat, user int64, data
 	case "reminder", "collection", "reminder_text", "reminder_schedule", "reminder_list", "reminder_delivery", "reminder_on", "reminder_off":
 		h.reminderButton(ctx, c, user, kind, now)
 		return
-	case "city", "time":
-		prompt := map[string]string{"city": "Укажите город. Часовой пояс обновится вместе с ним.", "time": "Во сколько отправлять сводку? Укажите ЧЧ:ММ."}
+	case "city", "time", "dayoff":
+		prompt := map[string]string{"city": "Укажите город. Часовой пояс обновится вместе с ним.", "time": "Во сколько отправлять сводку? Укажите ЧЧ:ММ.", "dayoff": dayPrompt}
 		h.ask(ctx, c, user, kind, prompt[kind])
 		return
 	case "pin":
 		c.Pin = !c.Pin
 	case "reminders":
 		c.Reminders = !c.Reminders
+	case "holidays":
+		c.Holidays = !c.Holidays
 	default:
 		return
 	}

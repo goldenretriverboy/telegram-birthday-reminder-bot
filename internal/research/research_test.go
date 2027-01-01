@@ -38,6 +38,34 @@ func TestUnsafeRedirectAndInjectedLink(t *testing.T) {
 }
 
 const excerpt = "В тестовой лаборатории команда собрала первый прототип."
+const retelling = "Команда в лаборатории собрала первый прототип и готовится показать его коллегам."
+
+func TestSummaryIsCheckedAgainstSource(t *testing.T) {
+	const source = "A team of 12 engineers built the first prototype in 2026. It is 3.5 times lighter and costs $1,200."
+	for _, good := range []string{
+		retelling, "«" + retelling + "»", "Двенадцать инженеров собрали первый прототип, он в 3,5 раза легче прежнего.",
+		"Команда из 12 инженеров собрала в 2026 году прототип стоимостью 1200 долларов.",
+	} {
+		if summary(good, source) == "" {
+			t.Error("rejected", good)
+		}
+	}
+	for _, bad := range []string{
+		"Команда из 40 инженеров собрала первый прототип в лаборатории.", "Прототип стал на 90% легче, чем все прежние образцы устройства.",
+		"A team of engineers built the first prototype in the laboratory.", "Коротко о главном.",
+		"Подробности читайте на сайте example.com, там есть все детали проекта.", "Команда собрала <b>первый</b> прототип и готовится показать его коллегам.",
+		strings.Repeat("Очень длинный пересказ. ", 30),
+	} {
+		if summary(bad, source) != "" {
+			t.Error("accepted", bad)
+		}
+	}
+	for host, want := range map[string]string{"newatlas.com": "newatlas.com", "news.mit.edu": "mit.edu", "www.esa.int": "esa.int", "newatlas.com.evil.example": "", "notesa.int": ""} {
+		if publisher(host) != want {
+			t.Error(host)
+		}
+	}
+}
 
 func TestOnlyCompleteParagraphs(t *testing.T) {
 	html := `<head><title>Чужая новость.</title></head><body>
@@ -64,7 +92,7 @@ func TestOnlyCompleteParagraphs(t *testing.T) {
 }
 
 func TestEvidenceBoundToSource(t *testing.T) {
-	const url = "https://nplus1.ru/article"
+	const url = "https://newatlas.com/article"
 	seen := 0
 	read := func(_ context.Context, u string) (string, error) {
 		seen++
@@ -78,12 +106,12 @@ func TestEvidenceBoundToSource(t *testing.T) {
 			return "", errBlocked
 		}
 	}
-	items := collect(context.Background(), []string{"https://nplus1.ru.evil.example/post", url, url + "#copy", url + "?utm_source=demo", url + "2"}, nil, read).items
-	got := selectItems(items, []int{0, 99, -1, 1, 2, 1}, 4)
-	if seen != 2 || len(got) != 1 || got[0].Text != excerpt || got[0].URL != url {
+	items := collect(context.Background(), []string{"https://newatlas.com.evil.example/post", url, url + "#copy", url + "?utm_source=demo", url + "2"}, nil, read).items
+	got := selectItems(items, []Pick{{0, retelling}, {99, retelling}, {-1, retelling}, {1, "Прототипов стало уже 50 штук, и все они работают."}, {1, retelling}, {2, retelling}, {1, retelling}}, 4)
+	if seen != 2 || len(got) != 1 || got[0].Text != retelling || got[0].URL != url {
 		t.Fatal(seen, got)
 	}
-	if text := Render(got); !strings.Contains(text, excerpt) || !strings.Contains(text, url) {
+	if text := Render(got); !strings.Contains(text, retelling) || !strings.Contains(text, url) || !strings.Contains(text, "Источник: newatlas.com") || strings.Contains(text, excerpt) {
 		t.Fatal(text)
 	}
 	if len(collect(context.Background(), []string{url}, got, read).items) != 0 || seen != 2 {
@@ -104,13 +132,13 @@ func TestNoEvidenceNoFinding(t *testing.T) {
 			}, HTTP: &http.Client{Transport: fakeHTTP(func(*http.Request) (*http.Response, error) {
 				calls++
 				if calls == 1 {
-					search := `{"type":"web_search_call","action":{"sources":[{"url":"https://nplus1.ru/a"}]}},`
+					search := `{"type":"web_search_call","action":{"sources":[{"url":"https://newatlas.com/a"}]}},`
 					if kind == "annotation only" {
 						search = ""
 					}
-					return reply(200, `{"status":"completed","output":[`+search+`{"type":"message","content":[{"type":"output_text","text":"Проверено мной!","annotations":[{"type":"url_citation","url":"https://nplus1.ru/a"}]}]}]}`), nil
+					return reply(200, `{"status":"completed","output":[`+search+`{"type":"message","content":[{"type":"output_text","text":"Проверено мной!","annotations":[{"type":"url_citation","url":"https://newatlas.com/a"}]}]}]}`), nil
 				}
-				raw := `{"items":[{"text":"Команда создала ещё 50 прототипов.","url":"https://nplus1.ru/a"}]}`
+				raw := `{"items":[{"text":"Команда создала ещё 50 прототипов.","url":"https://newatlas.com/a"}]}`
 				if kind == "wrong index" {
 					raw = `{"items":[22]}`
 				}
@@ -129,7 +157,7 @@ func TestPageToSelection(t *testing.T) {
 	// Only the in-memory transport sees the request. No DNS or socket access.
 	original := pages
 	defer func() { pages = original }()
-	const address = "https://nplus1.ru/offline-test"
+	const address = "https://newatlas.com/offline-test"
 	for _, tc := range []struct {
 		status       int
 		format, body string
@@ -150,8 +178,8 @@ func TestPageToSelection(t *testing.T) {
 			return res, nil
 		})}
 		choices := collect(context.Background(), []string{address}, nil, ReadPage).items
-		got := selectItems(choices, []int{1}, 1)
-		if len(got) != tc.want || len(got) > 0 && (got[0].URL != address || got[0].Text != excerpt) {
+		got := selectItems(choices, []Pick{{1, retelling}}, 1)
+		if len(got) != tc.want || len(got) > 0 && (got[0].URL != address || got[0].Text != retelling) {
 			t.Fatal(tc, got)
 		}
 	}

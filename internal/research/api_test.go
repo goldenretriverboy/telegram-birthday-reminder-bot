@@ -34,15 +34,15 @@ func TestResponses(t *testing.T) {
 			if b["max_tool_calls"] != float64(6) || b["tools"] == nil || !strings.Contains(b["input"].(string), "yesterday") {
 				t.Fatal(b)
 			}
-			return reply(200, `{"status":"completed","output":[{"type":"web_search_call","action":{"sources":[{"url":"https://nplus1.ru/a"}]}},{"type":"message","content":[{"type":"output_text","text":"found!"}]}]}`), nil
+			return reply(200, `{"status":"completed","output":[{"type":"web_search_call","action":{"sources":[{"url":"https://newatlas.com/a"}]}},{"type":"message","content":[{"type":"output_text","text":"found!"}]}]}`), nil
 		}
 		if b["tools"] != nil || b["text"] == nil || !strings.Contains(b["input"].(string), excerpt) || strings.Contains(b["input"].(string), "found!") {
 			t.Fatal(b)
 		}
-		return reply(200, `{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"{\"items\":[99,1,1],\"style\":{\"greeting\":\"+45\",\"tip\":\"\"}}"}]}]}`), nil
+		return reply(200, `{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"{\"items\":[{\"id\":99,\"text\":\"Команда в лаборатории собрала первый прототип и готовится показать его коллегам.\"},{\"id\":1,\"text\":\"Команда в лаборатории собрала первый прототип и готовится показать его коллегам.\"},{\"id\":1,\"text\":\"Команда в лаборатории собрала первый прототип и готовится показать его коллегам.\"}],\"style\":{\"greeting\":\"+45\",\"tip\":\"\"}}"}]}]}`), nil
 	})}}
 	res, err := api.Generate(context.Background(), "test-only", "model", Request{History: []Item{{Topic: "yesterday"}}, Forecast: "-5"})
-	if err != nil || len(res.Items) != 1 || calls != 2 || res.Items[0].Text != excerpt || res.Items[0].URL != "https://nplus1.ru/a" || res.Style.Encode("-5") != "" {
+	if err != nil || len(res.Items) != 1 || calls != 2 || res.Items[0].Text != retelling || res.Items[0].URL != "https://newatlas.com/a" || res.Style.Encode("-5") != "" {
 		t.Fatal(res, err, calls)
 	}
 }
@@ -106,7 +106,7 @@ func TestAnonymousResearchReport(t *testing.T) {
 					if tc.mode == "rejected" {
 						return reply(401, `{"error":{"message":"PRIVATE_REASON"}}`), nil
 					}
-					sources := `[{"url":"https://nplus1.ru/PRIVATE_URL"}]`
+					sources := `[{"url":"https://newatlas.com/PRIVATE_URL"}]`
 					if tc.mode == "no-sources" {
 						sources = "[]"
 					}
@@ -118,12 +118,12 @@ func TestAnonymousResearchReport(t *testing.T) {
 				if tc.mode == "error" {
 					return nil, errors.New("PRIVATE_ERROR")
 				}
-				ids := "[1]"
+				ids := `[{"id":1,"text":"` + retelling + `"}]`
 				if tc.mode == "empty-selection" {
 					ids = "[]"
 				}
 				if tc.mode == "bad-index" {
-					ids = "[42]"
+					ids = `[{"id":42,"text":"` + retelling + `"}]`
 				}
 				raw, _ := json.Marshal(`{"items":` + ids + `,"style":{"greeting":"Доброе утро, команда!","tip":""}}`)
 				return reply(200, `{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":`+string(raw)+`}]}]}`), nil
@@ -146,6 +146,40 @@ func TestAnonymousResearchReport(t *testing.T) {
 				if rec[k] != v {
 					t.Errorf("%s: got %v expected %v", k, rec[k], v)
 				}
+			}
+		})
+	}
+}
+
+func TestMoodRequest(t *testing.T) {
+	for _, tc := range []struct{ name, text, reason string }{
+		{"ok", `{"weather":"Туман прячет горы, зато кофе сегодня особенно вкусный.","thought":"Маленький шаг сегодня лучше большого плана на потом.","author":""}`, "ok"},
+		{"numbers", `{"weather":"PRIVATE будет +25 и жара","thought":"","author":""}`, "rejected_text"},
+		{"broken", `PRIVATE`, "invalid_output"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var log bytes.Buffer
+			old := slog.Default()
+			slog.SetDefault(slog.New(slog.NewJSONHandler(&log, nil)))
+			defer slog.SetDefault(old)
+			var stats Usage
+			api := API{Observe: func(u Usage) { stats = u }, HTTP: &http.Client{Transport: fakeHTTP(func(r *http.Request) (*http.Response, error) {
+				var b map[string]any
+				if err := json.NewDecoder(r.Body).Decode(&b); err != nil {
+					t.Fatal(err)
+				}
+				if b["tools"] != nil || b["text"] == nil || !strings.Contains(b["input"].(string), "PRIVATE_CITY") || !strings.Contains(b["input"].(string), "пятница") || !strings.Contains(b["input"].(string), "PRIVATE_OLD") {
+					t.Fatal(b)
+				}
+				raw, _ := json.Marshal(tc.text)
+				return reply(200, `{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":`+string(raw)+`}]}]}`), nil
+			})}}
+			m, err := api.Mood(context.Background(), "PRIVATE_KEY", "PRIVATE_MODEL", MoodRequest{Forecast: "PRIVATE_CITY, от -11 до -4 °C, туман", Weekday: "пятница", Exclude: []string{"PRIVATE_OLD"}})
+			if (err == nil) != (tc.reason == "ok") || m.Empty() != (err != nil) || stats.Stage != "mood" {
+				t.Fatal(m, err, stats)
+			}
+			if strings.Contains(log.String(), "PRIVATE") || strings.Contains(log.String(), "Туман") || !strings.Contains(log.String(), `"reason":"`+tc.reason+`"`) {
+				t.Fatal(log.String())
 			}
 		})
 	}

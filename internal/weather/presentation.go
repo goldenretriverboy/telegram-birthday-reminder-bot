@@ -70,6 +70,11 @@ func DailyGreeting(day time.Time) string {
 }
 
 func Opening(day time.Time, forecast, raw string) Presentation {
+	return OpeningWith(day, forecast, raw, "")
+}
+
+// OpeningWith puts a validated note after the forecast in place of the short local tip.
+func OpeningWith(day time.Time, forecast, raw, note string) Presentation {
 	if forecast == "" {
 		return Presentation{}
 	}
@@ -84,6 +89,9 @@ func Opening(day time.Time, forecast, raw string) Presentation {
 		s.Tip = tips[len(tips)-1]
 	}
 	text := s.Greeting + "\n" + forecast + "."
+	if note != "" {
+		return Presentation{Text: text + " " + note, Custom: custom, Advice: true}
+	}
 	if s.Tip != "" {
 		text += " " + s.Tip
 	}

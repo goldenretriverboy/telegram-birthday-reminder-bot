@@ -10,3 +10,9 @@ var Reminders string
 
 //go:embed 003.sql
 var CombinedDelivery string
+
+//go:embed 004.sql
+var Mood string
+
+//go:embed 005.sql
+var Holidays string

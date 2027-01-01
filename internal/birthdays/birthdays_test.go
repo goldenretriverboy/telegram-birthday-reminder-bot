@@ -43,3 +43,25 @@ func TestCalendar(t *testing.T) {
 		}
 	}
 }
+
+func TestWhen(t *testing.T) {
+	friday := time.Date(2027, 1, 1, 8, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		date string
+		want string
+	}{
+		{"04.01", "в понедельник, 4 января (через 3 дня)"},
+		{"10.01", "в воскресенье, 10 января (через 9 дней)"},
+		{"02.01", "завтра, в субботу, 2 января"},
+		{"22.01", "в пятницу, 22 января (через 21 день)"},
+		{"12.01", "во вторник, 12 января (через 11 дней)"},
+	} {
+		p, err := Parse("А " + tc.date)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := When(friday, p.Next(friday)); got != tc.want {
+			t.Errorf("%s: %s", tc.date, got)
+		}
+	}
+}
