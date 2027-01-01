@@ -7,3 +7,6 @@ var Search string
 
 //go:embed write.txt
 var Write string
+
+//go:embed mood.txt
+var Mood string

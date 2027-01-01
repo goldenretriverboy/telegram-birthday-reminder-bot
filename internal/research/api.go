@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -53,14 +54,14 @@ type API struct {
 }
 
 var ErrRejected = errors.New("key rejected")
-var errEmpty = errors.New("no verified results")
+var ErrEmpty = errors.New("no verified results")
 var errIncomplete = errors.New("incomplete response")
 var errNoSources = errors.New("missing search sources")
 var errNoText = errors.New("missing response text")
 
 type object = map[string]any
 
-func (a API) call(ctx context.Context, key, model, instructions string, input object, stage string, limit int) (string, []string, error) {
+func (a API) call(ctx context.Context, key, model, instructions string, input object, stage string, limit int, schema object) (string, []string, error) {
 	if key == "" {
 		return "", nil, ErrRejected
 	}
@@ -79,13 +80,6 @@ func (a API) call(ctx context.Context, key, model, instructions string, input ob
 		body["include"] = []string{"web_search_call.action.sources"}
 		body["max_tool_calls"] = limit
 	} else {
-		forecast, _ := input["forecast"].(string)
-		style := object{"type": "object", "additionalProperties": false, "required": []string{"greeting", "tip"}, "properties": object{
-			"greeting": object{"type": "string", "enum": weather.Greetings()},
-			"tip":      object{"type": "string", "enum": weather.Tips(forecast)},
-		}}
-		schema := object{"type": "object", "required": []string{"items", "style"}, "additionalProperties": false, "properties": object{
-			"items": object{"type": "array", "items": object{"type": "integer"}, "maxItems": 8}, "style": style}}
 		body["text"] = object{"format": object{"name": "digest", "type": "json_schema", "strict": true, "schema": schema}}
 	}
 	var response struct {
@@ -152,7 +146,7 @@ func (a API) call(ctx context.Context, key, model, instructions string, input ob
 }
 
 func (a API) Probe(ctx context.Context, key, model string) error {
-	_, _, e := a.call(ctx, key, model, "Найди официальный сайт Open-Meteo. Дай только ссылку с источником.", object{"site": "Open-Meteo"}, "probe", 1)
+	_, _, e := a.call(ctx, key, model, "Найди официальный сайт Open-Meteo. Дай только ссылку с источником.", object{"site": "Open-Meteo"}, "probe", 1, nil)
 	return e
 }
 
@@ -175,7 +169,7 @@ func (a API) Generate(ctx context.Context, key, model string, r Request) (Result
 	stage, reason := "search", "ok"
 	var scan extraction
 	selected := 0
-	_, sources, e := a.call(ctx, key, model, prompts.Search, data, stage, 6)
+	_, sources, e := a.call(ctx, key, model, prompts.Search, data, stage, 6, nil)
 	// One record per attempt, even on early returns. Never log raw errors,
 	// URLs, prompts, identifiers or any other provider/user-supplied strings.
 	defer func() {
@@ -204,26 +198,37 @@ func (a API) Generate(ctx context.Context, key, model string, r Request) (Result
 		default:
 			reason = "no_paragraphs"
 		}
-		return Result{}, errEmpty
+		return Result{}, ErrEmpty
 	}
 	var choices []object
 	for j, c := range candidates {
-		choices = append(choices, object{"id": j + 1, "text": c.Text})
+		site := ""
+		if u, e := url.Parse(c.URL); e == nil {
+			site = publisher(u.Hostname())
+		}
+		choices = append(choices, object{"id": j + 1, "site": site, "text": c.Text})
 	}
 	input := object{"candidates": choices, "forecast": r.Forecast, "monday": r.Monday, "category": r.Category}
 	stage = "selection"
-	raw, _, e := a.call(ctx, key, model, prompts.Write, input, stage, 0)
+	style := object{"type": "object", "additionalProperties": false, "required": []string{"greeting", "tip"}, "properties": object{
+		"greeting": object{"type": "string", "enum": weather.Greetings()},
+		"tip":      object{"type": "string", "enum": weather.Tips(r.Forecast)},
+	}}
+	schema := object{"type": "object", "required": []string{"items", "style"}, "additionalProperties": false, "properties": object{
+		"items": object{"type": "array", "maxItems": 8, "items": object{"type": "object", "additionalProperties": false, "required": []string{"id", "text"},
+			"properties": object{"id": object{"type": "integer"}, "text": object{"type": "string"}}}}, "style": style}}
+	raw, _, e := a.call(ctx, key, model, prompts.Write, input, stage, 0, schema)
 	if e != nil {
 		reason = failureReason(e)
 		return Result{}, e
 	}
 	var selection struct {
-		Items []int
+		Items []Pick
 		Style weather.Style
 	}
 	if json.Unmarshal([]byte(raw), &selection) != nil || selection.Items == nil {
 		reason = "invalid_output"
-		return Result{}, errEmpty
+		return Result{}, ErrEmpty
 	}
 	count := 1
 	if r.Monday {
@@ -237,9 +242,58 @@ func (a API) Generate(ctx context.Context, key, model string, r Request) (Result
 	}
 	if len(items) == 0 {
 		reason = "invalid_selection"
-		return Result{}, errEmpty
+		return Result{}, ErrEmpty
 	}
 	return Result{Items: items, Style: selection.Style}, nil
+}
+
+type MoodRequest struct {
+	Date, Weekday, Forecast string
+	Manual                  bool
+	Thought                 bool // a thought of the day is wanted today
+	Birthday, Jubilee       bool // someone in the team celebrates today
+	Exclude                 []string
+}
+
+// Mood is one short request without tools. It never depends on the search,
+// so the opening stays lively on days without a verified finding.
+func (a API) Mood(ctx context.Context, key, model string, r MoodRequest) (weather.Mood, error) {
+	ctx, cancel := context.WithTimeout(ctx, 40*time.Second)
+	defer cancel()
+	start := time.Now()
+	reason := "ok"
+	var mood weather.Mood
+	defer func() {
+		slog.Info("Digest mood", "manual_refresh", r.Manual, "reason", reason, "weather", mood.Weather != "",
+			"thought", mood.Thought != "", "quote", mood.Author != "", "wish", mood.Wish != "", "elapsed_ms", time.Since(start).Milliseconds())
+	}()
+	text := object{"type": "string"}
+	schema := object{"type": "object", "additionalProperties": false, "required": []string{"weather", "thought", "author", "wish"},
+		"properties": object{"weather": text, "thought": text, "author": text, "wish": text}}
+	input := object{"date": r.Date, "weekday": r.Weekday, "forecast": r.Forecast, "exclude": r.Exclude,
+		"want_thought": r.Thought, "birthday": r.Birthday, "jubilee": r.Jubilee}
+	raw, _, e := a.call(ctx, key, model, prompts.Mood, input, "mood", 0, schema)
+	if e != nil {
+		reason = failureReason(e)
+		return weather.Mood{}, e
+	}
+	var written weather.Mood
+	if json.Unmarshal([]byte(raw), &written) != nil {
+		reason = "invalid_output"
+		return weather.Mood{}, ErrEmpty
+	}
+	mood = written.Clean(r.Forecast)
+	if !r.Thought {
+		mood.Thought, mood.Author = "", ""
+	}
+	if !r.Birthday {
+		mood.Wish = ""
+	}
+	if mood.Empty() {
+		reason = "rejected_text"
+		return weather.Mood{}, ErrEmpty
+	}
+	return mood, nil
 }
 
 func failureReason(err error) string {

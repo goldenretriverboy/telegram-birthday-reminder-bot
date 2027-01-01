@@ -84,15 +84,30 @@ var pages = &http.Client{
 	CheckRedirect: func(*http.Request, []*http.Request) error { return errBlocked },
 }
 
-// Only exact editorial hosts, never a wildcard or a model-provided domain.
-var publishers = []string{"nplus1.ru", "elementy.ru", "www.nkj.ru", "news.itmo.ru", "www.msu.ru", "new.ras.ru"}
+// International editorial sites and their subdomains, never a model-provided domain.
+var publishers = []string{
+	"sciencedaily.com", "mit.edu", "nasa.gov", "esa.int",
+	"quantamagazine.org", "scientificamerican.com", "newscientist.com", "smithsonianmag.com",
+	"arstechnica.com", "newatlas.com", "interestingengineering.com", "singularityhub.com",
+	"popsci.com", "space.com", "theguardian.com", "goodnewsnetwork.org",
+}
+
+func publisher(host string) string {
+	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	for _, p := range publishers {
+		if host == p || strings.HasSuffix(host, "."+p) {
+			return p
+		}
+	}
+	return ""
+}
 
 func articleURL(raw string) bool {
 	if !safeURL(raw) {
 		return false
 	}
 	u, _ := url.Parse(raw)
-	return slices.Contains(publishers, strings.ToLower(u.Hostname())) && len(u.Path) > 1 && u.Fragment == ""
+	return publisher(u.Hostname()) != "" && len(u.Path) > 1 && u.Fragment == ""
 }
 
 func ReadPage(ctx context.Context, raw string) (string, error) {
@@ -103,6 +118,8 @@ func ReadPage(ctx context.Context, raw string) (string, error) {
 	if e != nil {
 		return "", errBlocked
 	}
+	req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; TeamDigestBot/1.0)")
+	req.Header.Set("Accept", "text/html")
 	res, e := pages.Do(req)
 	if e != nil {
 		return "", errBlocked
@@ -249,7 +266,7 @@ func inlineText(b *strings.Builder, n *parser.Node) bool {
 			b.WriteString(c.Data)
 		case parser.ElementNode:
 			switch c.Data {
-			case "b", "strong", "i", "em", "span", "a", "mark", "time", "abbr":
+			case "b", "strong", "i", "em", "span", "a", "mark", "time", "abbr", "sup", "sub", "cite", "q", "u", "small":
 				if excluded(c) || !inlineText(b, c) {
 					return false
 				}
@@ -263,11 +280,32 @@ func inlineText(b *strings.Builder, n *parser.Node) bool {
 	return true
 }
 
-var prose = regexp.MustCompile(`^[А-ЯЁ][А-Яа-яЁёA-Za-z0-9 ,.:()«»„“”%–—‑-]+\.$`)
+var letters = regexp.MustCompile(`\p{L}{3}`)
 
+// A source paragraph is only read by the model, so any language and length
+// of ordinary prose is accepted. The published text is checked in summary.
 func usable(s string) bool {
 	n := len(strings.Fields(s))
-	return n >= 4 && n <= 25 && utf8.RuneCountInString(s) <= 220 && prose.MatchString(s) && !embeddedLink.MatchString(s) && !strings.Contains(s, "...")
+	return n >= 6 && n <= 160 && utf8.RuneCountInString(s) <= 1200 && letters.MatchString(s)
+}
+
+var cyrillic = regexp.MustCompile(`[а-яё]`)
+var number = regexp.MustCompile(`[0-9]+(?:[.,][0-9]+)?`)
+
+// summary accepts a short Russian retelling. Every number must be present in
+// the source text, so the model cannot invent a figure, a year or a percentage.
+func summary(text, source string) string {
+	text = strings.Trim(strings.Join(strings.Fields(text), " "), "«»\"“”„ ")
+	if n := utf8.RuneCountInString(text); n < 40 || n > 420 || !cyrillic.MatchString(text) || embeddedLink.MatchString(text) || strings.ContainsAny(text, "<>") {
+		return ""
+	}
+	plain := strings.ReplaceAll(strings.ReplaceAll(source, ",", ""), "\u00a0", " ")
+	for _, n := range number.FindAllString(text, -1) {
+		if !strings.Contains(plain, strings.ReplaceAll(n, ",", ".")) && !strings.Contains(source, n) {
+			return ""
+		}
+	}
+	return text
 }
 
 type extraction struct {
@@ -277,6 +315,7 @@ type extraction struct {
 
 // Only server-side reads can produce candidates. Never pass the generated
 // search summary, snippets or URLs from the writer to the renderer.
+// One candidate is the opening of one article.
 func collect(ctx context.Context, sources []string, history []Item, read Reader) extraction {
 	seen := map[string]bool{}
 	for _, i := range history {
@@ -303,39 +342,55 @@ func collect(ctx context.Context, sources []string, history []Item, read Reader)
 			continue
 		}
 		result.pages++
-		taken := 0
+		var lines []string
+		size := 0
 		for line := range strings.SplitSeq(page, "\n") {
 			if !usable(line) {
 				continue
 			}
-			if seen[norm(line)] {
-				result.duplicates++
-				continue
+			if size += utf8.RuneCountInString(line); size > 2400 {
+				break
 			}
-			seen[norm(line)] = true
-			result.items = append(result.items, Item{URL: raw, Text: line})
-			taken++
-			if taken == 3 {
+			lines = append(lines, line)
+			if len(lines) == 8 {
 				break
 			}
 		}
+		text := strings.Join(lines, "\n")
+		if text == "" {
+			continue
+		}
+		if seen[norm(text)] {
+			result.duplicates++
+			continue
+		}
+		seen[norm(text)] = true
+		result.items = append(result.items, Item{URL: raw, Text: text})
 	}
 	return result
 }
 
-func selectItems(items []Item, ids []int, limit int) []Item {
+// Pick is the model's choice of a candidate and its retelling in Russian.
+type Pick struct {
+	ID   int    `json:"id"`
+	Text string `json:"text"`
+}
+
+// The address always comes from the page that was read, never from the model.
+func selectItems(items []Item, picks []Pick, limit int) []Item {
 	seen := map[string]bool{}
 	var selected []Item
-	for _, id := range ids {
-		if id <= 0 || id > len(items) {
+	for _, p := range picks {
+		if p.ID <= 0 || p.ID > len(items) {
 			continue
 		}
-		i := items[id-1]
-		if seen[i.URL] {
+		i := items[p.ID-1]
+		text := summary(p.Text, i.Text)
+		if seen[i.URL] || text == "" {
 			continue
 		}
 		seen[i.URL] = true
-		selected = append(selected, i)
+		selected = append(selected, Item{URL: i.URL, Text: text})
 		if len(selected) == limit {
 			break
 		}
@@ -346,7 +401,11 @@ func selectItems(items []Item, ids []int, limit int) []Item {
 func Render(items []Item) string {
 	var lines []string
 	for _, i := range items {
-		lines = append(lines, "«"+html.EscapeString(i.Text)+"» "+`<a href="`+html.EscapeString(i.URL)+`">Источник</a>`)
+		label := "Источник"
+		if u, e := url.Parse(i.URL); e == nil && publisher(u.Hostname()) != "" {
+			label += ": " + publisher(u.Hostname())
+		}
+		lines = append(lines, html.EscapeString(i.Text)+"\n"+`<a href="`+html.EscapeString(i.URL)+`">`+label+`</a>`)
 	}
 	return strings.Join(lines, "\n\n")
 }

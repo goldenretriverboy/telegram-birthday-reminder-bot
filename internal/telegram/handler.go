@@ -187,7 +187,7 @@ func (h *Handler) Message(ctx context.Context, m *models.Message) {
 		h.say(ctx, tg, help)
 	case "/add", "/edit", "/remove", "/list":
 		h.people(ctx, c, m, cmd, arg, now)
-	case "/settings", "/setup", "/forget", "/digest", "time", "city", "reminder_text", "reminder_schedule":
+	case "/settings", "/setup", "/forget", "/digest", "time", "city", "dayoff", "reminder_text", "reminder_schedule":
 		if !h.API.Admin(ctx, tg, actor) {
 			h.say(ctx, tg, denied)
 			return

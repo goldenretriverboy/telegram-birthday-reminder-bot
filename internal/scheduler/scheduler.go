@@ -10,7 +10,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/goldenretriverboy/telegram-birthday-reminder-bot/internal/birthdays"
 	"github.com/goldenretriverboy/telegram-birthday-reminder-bot/internal/digest"
 	"github.com/goldenretriverboy/telegram-birthday-reminder-bot/internal/store"
 )
@@ -92,12 +91,21 @@ func (s *Scheduler) tickChat(ctx context.Context, c store.Chat, now time.Time) e
 			return err
 		}
 	}
+	cal, e := s.DB.Calendar(c)
+	if e != nil {
+		return e
+	}
 	// Tomorrow's digest may be prepared before midnight today.
 	for _, target := range []time.Time{due, due.AddDate(0, 0, 1)} {
 		delta := target.Sub(d)
-		if delta > 0 && delta <= 30*time.Minute && !birthdays.Weekend(target) {
+		if delta > 0 && delta <= 30*time.Minute {
 			slot := 1 + int((30*time.Minute-delta)/(10*time.Minute))
-			if e = s.Digest.Prepare(ctx, c, target, slot); e != nil {
+			// A day off has no digest, only a wish for a birthday.
+			prepare := s.Digest.Prepare
+			if cal.Off(target) {
+				prepare = s.Digest.PrepareWish
+			}
+			if e = prepare(ctx, c, target, slot); e != nil {
 				slog.Warn("preparation failed")
 			}
 		}
@@ -143,7 +151,11 @@ func (s *Scheduler) sendDue(ctx context.Context, c store.Chat, d, due time.Time,
 	}
 	batch := delivery{note: note}
 	if dailyDue {
-		full := !birthdays.Weekend(d) && d.Sub(due) <= 3*time.Hour
+		cal, e := s.DB.Calendar(c)
+		if e != nil {
+			return e
+		}
+		full := !cal.Off(d) && d.Sub(due) <= 3*time.Hour
 		ps, e := s.DB.People(c.ID)
 		if e != nil {
 			return e
